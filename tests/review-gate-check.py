@@ -489,6 +489,49 @@ class ReviewGate(CaseFixture):
         )
         self.assertIn("another gate", refused.stderr)
 
+    def test_ingest_follow_up_reopens_case_and_refuses_after_request(self) -> None:
+        case = self.build("ingestfollowup", "ingest", "--clean")
+        ingest_view = self.view(case, "ingest")
+        gate_view = self.view(case, "investigation_gate")
+        self.assertTrue(ingest_view["can_request_follow_up"])
+        self.assertTrue(gate_view["can_request_follow_up"])
+        nonce = self.nonce(case, "investigation_gate")
+        # Stale shown digest is refused without touching orchestration state.
+        stale = self.seam(
+            case, "request-follow-up", "--instructions", "Fix the source URL.",
+            "--nonce", nonce, "--digest", gate_view["digest"],
+            "--shown-gate", "ingest", "--shown-digest", "0" * 64,
+            *DECIDER, expect=4,
+        )
+        self.assertIn("changed", stale.stderr)
+        self.seam(
+            case, "request-follow-up", "--instructions", "Fix the source URL.",
+            "--nonce", nonce, "--digest", gate_view["digest"],
+            "--shown-gate", "ingest", "--shown-digest", ingest_view["digest"],
+            *DECIDER,
+        )
+        self.assertEqual(self.phase(case), "investigation")
+        state = json.loads((case / "data/orchestration.json").read_text(encoding="utf-8"))
+        self.assertNotIn("investigation_gate", state["approvals"])
+        self.assertEqual(state["decisions"], {})
+        # Once reopened, editing a previously bound artifact passes validate-case.py.
+        bundle_path = case / "data/evidence-bundle.json"
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        bundle["run_id"] = "followup-run"
+        bundle_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+        checked = subprocess.run([sys.executable, str(ROOT / "scripts/validate-case.py"), str(case)], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+        # Once ingest is requested, follow-up is no longer offered or accepted.
+        requested = self.build("ingestrequested", "ingest", "--clean")
+        self.seam(
+            requested, "decide-ingest", "requested", "--nonce", self.nonce(requested, "ingest"),
+            "--digest", self.view(requested, "ingest")["digest"], *DECIDER,
+        )
+        self.assertFalse(self.view(requested, "ingest")["can_request_follow_up"])
+        refused = self.seam(requested, "request-follow-up", "--instructions", "Too late.", expect=3)
+        self.assertIn("follow-up", refused.stderr)
+
 
 def as_pre_ledger_v1(case: Path) -> None:
     """Rewrite a case as one saved before the rename and the nonce ledger."""

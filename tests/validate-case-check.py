@@ -503,6 +503,11 @@ def main() -> int:
     check("evidence: bad extraction_confidence", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("extraction_confidence", "total"))), True)
     check("evidence: human_verification non-bool", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("human_verification_required", "no"))), True)
     check("evidence: bad sha256", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("sha256", "zz"))), True)
+    check("evidence: source_url missing scheme", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("source_url", "example.org/filing"))), True)
+    check("evidence: source_url with spaces", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("source_url", "https://example.org/my filing"))), True)
+    check("evidence: non-http URI scheme accepted", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("source_url", "manual://reviewed-copy"))), False)
+    check("evidence: accessed date-only rejected", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("accessed", "2026-06-01"))), True)
+    check("evidence: accessed impossible calendar date rejected", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0].__setitem__("accessed", "2026-02-30T12:00:00Z"))), True)
     check("evidence: claim_link missing text", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0]["claim_links"][0].pop("claim_text"))), True)
     check("evidence: claim_link bad support_type", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0]["claim_links"][0].__setitem__("support_type", "loose"))), True)
     check("evidence: gate bad confidence_effect", vc.validate_evidence_bundle(mutate(valid_evidence_bundle(), lambda d: d["items"][0]["missing_source_gate"].__setitem__("confidence_effect", "cap_zero"))), True)
@@ -774,6 +779,61 @@ def main() -> int:
               [] if out.returncode == 1 and "Traceback" not in out.stderr
               and "1 validation error" in out.stderr and "findings.json: not found" in out.stderr
               else [f"rc={out.returncode} {out.stderr.strip()[-300:]}"], False)
+
+        # Shakedown / member feedback: malformed passage language in a born 1.1 case
+        # fails validate-case before sealing, instead of only at Ingest.
+        bad_lang = Path(tmp) / "born-lang" / "test-case"
+        findings, fact_check, bundle, expressions = activated_documents(bad_lang)
+        (bad_lang / "data").mkdir(parents=True, exist_ok=True)
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "case-contract.py"), "activate-new", str(bad_lang)],
+                       check=True, capture_output=True)
+        (bad_lang / "data" / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
+        (bad_lang / "data" / "fact-check.json").write_text(json.dumps(fact_check), encoding="utf-8")
+        (bad_lang / "data" / "evidence-bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
+        # Recompute fingerprints after dropping language on the active passage.
+        expr = expressions["expressions"][0]
+        expr.pop("language")
+        core_fields = {
+            "text", "anchor_ref", "anchor_sha256", "original_evidence_bundle_id",
+            "original_artifact_sha256", "language", "attribution", "direct_quote",
+            "derived_from_expression_id", "derivative_type",
+        }
+        expr["expression_fingerprint"] = canonical_fingerprint({k: v for k, v in expr.items() if k in core_fields})
+        link = expr["finding_links"][0]
+        link["link_fingerprint"] = canonical_fingerprint({
+            "expression_fingerprint": expr["expression_fingerprint"],
+            "finding_id": link["finding_id"],
+            "finding_fingerprint": link["finding_fingerprint"],
+            "relation": link["relation"],
+        })
+        fact_check["claims"][0]["evidence_for"][0]["source_expression_refs"][0].update({
+            "expression_fingerprint": expr["expression_fingerprint"],
+            "link_fingerprint": link["link_fingerprint"],
+        })
+        (bad_lang / "data" / "fact-check.json").write_text(json.dumps(fact_check), encoding="utf-8")
+        (bad_lang / "data" / "source-expressions.json").write_text(json.dumps(expressions), encoding="utf-8")
+        out = subprocess.run([sys.executable, str(SCRIPT), str(bad_lang)], capture_output=True, text=True)
+        check("e2e: born 1.1 case refuses active passage missing BCP 47 language",
+              [] if out.returncode == 1 and "requires a BCP 47 language" in out.stdout + out.stderr
+              else [f"rc={out.returncode} {(out.stdout + out.stderr).strip()[-300:]}"], False)
+        expr["language"] = "English"
+        expr["expression_fingerprint"] = canonical_fingerprint({k: v for k, v in expr.items() if k in core_fields})
+        link["link_fingerprint"] = canonical_fingerprint({
+            "expression_fingerprint": expr["expression_fingerprint"],
+            "finding_id": link["finding_id"],
+            "finding_fingerprint": link["finding_fingerprint"],
+            "relation": link["relation"],
+        })
+        fact_check["claims"][0]["evidence_for"][0]["source_expression_refs"][0].update({
+            "expression_fingerprint": expr["expression_fingerprint"],
+            "link_fingerprint": link["link_fingerprint"],
+        })
+        (bad_lang / "data" / "fact-check.json").write_text(json.dumps(fact_check), encoding="utf-8")
+        (bad_lang / "data" / "source-expressions.json").write_text(json.dumps(expressions), encoding="utf-8")
+        out = subprocess.run([sys.executable, str(SCRIPT), str(bad_lang)], capture_output=True, text=True)
+        check("e2e: invalid passage language tag is refused before sealing",
+              [] if out.returncode == 1 and "language must be a BCP 47 tag" in out.stdout + out.stderr
+              else [f"rc={out.returncode} {(out.stdout + out.stderr).strip()[-300:]}"], False)
 
         legacy = Path(tmp) / "legacy-with-expression-file"
         (legacy / "data").mkdir(parents=True)

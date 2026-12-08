@@ -45,6 +45,7 @@ from evidence_anchors import (
     selected_source_texts,
     sha256_file,
 )
+from schema_check import format_ok
 from source_expression_contract import (
     bound_hashes,
     canonical_fingerprint,
@@ -60,6 +61,8 @@ from verdicts import (
 
 
 FACT_CHECK_CONFIDENCES = {"high", "medium", "low"}
+# Same BCP-47 rule as write-source-expressions.py and build-knowledge-batch.py.
+LANGUAGE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 CAPS = {"high", "medium", "low"}
 SUPPORT_TYPES = {"direct", "indirect", "inferred", "contradicted", "insufficient"}
 SOURCE_ROLES = {"primary", "secondary", "contextual"}
@@ -257,6 +260,7 @@ def validate_source_expressions(
     factcheck_data: dict[str, Any] | None,
     evidence_data: dict[str, Any] | None,
     enforce_positive_verdicts: bool = True,
+    require_language: bool = False,
 ) -> list[str]:
     """Validate the full activated expression chain; never infer semantic truth.
 
@@ -437,8 +441,19 @@ def validate_source_expressions(
                     )
             if timestamps != sorted(timestamps):
                 errors.append(f"{prefix}: lifecycle timestamps are not monotonic")
+        if "language" in expression:
+            language = expression.get("language")
+            if not isinstance(language, str) or not LANGUAGE.fullmatch(language):
+                errors.append(f"{prefix}: language must be a BCP 47 tag (got {language!r})")
         if state == "activated":
             active.add(expression_id)
+            if (
+                require_language
+                and not expression.get("derived_from_expression_id")
+                and expression.get("derivative_type") != "translation"
+                and "language" not in expression
+            ):
+                errors.append(f"{prefix}: active passage requires a BCP 47 language")
         links = expression.get("finding_links")
         if not isinstance(links, list) or not links:
             errors.append(f"{prefix}: finding_links must be a non-empty list")
@@ -1118,6 +1133,12 @@ def validate_evidence_bundle(data: dict[str, Any]) -> list[str]:
         for key in ("id", "query_or_task", "source_url", "accessed"):
             if not nonempty_string(item.get(key)):
                 errors.append(f"{prefix}: missing or empty '{key}'")
+        source_url = item.get("source_url")
+        if nonempty_string(source_url) and not format_ok("uri", source_url):
+            errors.append(f"{prefix}.source_url: must be a valid URI with a scheme and no spaces (got {source_url!r})")
+        accessed = item.get("accessed")
+        if nonempty_string(accessed) and not format_ok("date-time", accessed):
+            errors.append(f"{prefix}.accessed: must be an RFC 3339 date-time with timezone (got {accessed!r})")
         if item.get("acquisition_method") not in ACQUISITION_METHODS:
             errors.append(f"{prefix}.acquisition_method: must be one of {sorted(ACQUISITION_METHODS)}")
         if item.get("extraction_confidence") not in FACT_CHECK_CONFIDENCES:
@@ -1488,12 +1509,19 @@ def main() -> int:
                     )
         if not awaiting_findings and contract_data.get("project") != findings_data.get("project"):
             all_errors.append("case-contract.json: project must match findings.json")
+        events = contract_data.get("activation_events") or [{}]
+        first_kind = events[0].get("kind", "migration") if isinstance(events[0], dict) else "migration"
         expressions_path = case_dir / "data" / "source-expressions.json"
         expressions_data, errs = load_json(expressions_path)
         all_errors.extend(errs)
         if expressions_data is not None:
             all_errors.extend(validate_source_expressions(
-                case_dir, expressions_data, findings_data, factcheck_data, evidence_bundle_data
+                case_dir,
+                expressions_data,
+                findings_data,
+                factcheck_data,
+                evidence_bundle_data,
+                require_language=(first_kind == "born"),
             ))
         positions_path = case_dir / "data" / "source-positions.json"
         if positions_path.exists():
@@ -1513,8 +1541,6 @@ def main() -> int:
         # follow-up or an earlier gate's re-approval withdraws it; the next
         # approval appends a fresh binding. A migrated case that has never been
         # bound keeps its activation-time hashes enforced.
-        events = contract_data.get("activation_events") or [{}]
-        first_kind = events[0].get("kind", "migration") if isinstance(events[0], dict) else "migration"
         never_bound = not any(isinstance(event, dict) and event.get("kind") == "binding" for event in events)
         if investigation_gate_approved(case_dir) or (first_kind == "migration" and never_bound):
             latest = bound_hashes(contract_data)

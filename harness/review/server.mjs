@@ -403,8 +403,8 @@ export async function startReviewServer({
   async function requestFollowUp(body) {
     const fields = body && Object.hasOwn(body, "requestedBy") ? ["instructions", "digest", "requestedBy"] : ["instructions", "digest"];
     const { instructions, digest, requestedBy } = exactObject(body, fields, "follow-up");
-    if (!["investigation_gate", "report"].includes(gate))
-      return [400, { code: "invalid-decision", message: "A follow-up is requested from Investigation review or Report." }];
+    if (!["investigation_gate", "report", "ingest"].includes(gate))
+      return [400, { code: "invalid-decision", message: "A follow-up is requested from Investigation review, Report or Ingest." }];
     if (typeof instructions !== "string" || !instructions.trim() || instructions.length > MAX_FOLLOW_UP)
       return [400, { code: "note-required", message: `Describe the follow-up in at most ${MAX_FOLLOW_UP} characters.` }];
     const [refusal, view] = await decisionPreconditions(digest, true, requestedBy);
@@ -420,7 +420,7 @@ export async function startReviewServer({
         instructions,
         nonce,
         digest: gate === "investigation_gate" ? digest : investigation.digest,
-        ...(gate === "report" ? { shownGate: "report", shownDigest: digest } : {}),
+        ...(gate !== "investigation_gate" ? { shownGate: gate, shownDigest: digest } : {}),
         requestedBy: reviewer,
         requestedAt: now().toISOString(),
       }), "investigation_gate",

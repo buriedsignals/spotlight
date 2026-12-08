@@ -29,6 +29,7 @@ from .dependencies import (
     current_hashes,
     ingest_digest,
     investigation_gate_approval_matches,
+    material_only_case,
     require_investigation_gate_digest,
     rework_snapshot,
     sha256,
@@ -560,15 +561,20 @@ def request_follow_up(
     status = status_for(case, state, data_descriptor)
     phase = status["next_phase"]
     stopped = review.investigation_stop(status)
-    # Bind the Report the member actually saw in this same locked transaction.
+    # Bind the Report or Ingest page the member actually saw in this same locked transaction.
     if shown_gate is not None or shown_digest is not None:
-        if shown_gate != "report" or nonce is None or not isinstance(shown_digest, str):
-            raise OrchestrationError("a shown Report digest requires its page nonce and gate")
-        if review.review_digest(case, "report", data_descriptor) != shown_digest:
+        if shown_gate not in {"report", "ingest"} or nonce is None or not isinstance(shown_digest, str):
+            raise OrchestrationError("a shown page digest requires its page nonce and gate")
+        if review.review_digest(case, shown_gate, data_descriptor) != shown_digest:
             raise review.ReviewDigestChanged("review digest changed since the page loaded; reload and decide again")
-        if phase != "report":
-            raise OrchestrationError("the Report is no longer waiting for the member")
-    if not stopped and phase not in {
+        if phase != shown_gate or (shown_gate == "ingest" and status.get("ingest", {}).get("resume_at") != "decision"):
+            raise OrchestrationError(f"the {shown_gate.title()} gate is no longer waiting for the member")
+    can_follow_up_ingest = (
+        phase == "ingest"
+        and status.get("ingest", {}).get("resume_at") == "decision"
+        and not material_only_case(case)
+    )
+    if not stopped and not can_follow_up_ingest and phase not in {
         "investigation_gate_approval",
         "investigation_gate_finalization",
         "report",
