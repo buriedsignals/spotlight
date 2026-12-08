@@ -4,6 +4,31 @@ All notable changes to Spotlight. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed — A newsroom submit without the Pi launcher signs in itself
+
+- `node harness/pi/src/newsroom-submit.ts {CASE_DIR}` no longer reads
+  `SPOTLIGHT_EDITORIAL_MCP_TOKEN`. It signs in to the newsroom's Editorial MCP
+  with standard MCP OAuth and needs the new setting
+  `SPOTLIGHT_EDITORIAL_MCP_CLIENT_ID`. When a browser sign-in is needed it
+  prints a `SPOTLIGHT_SIGN_IN_URL: ` line and waits. On macOS the sign-in is
+  kept in the keychain, so later runs open no browser, and access is renewed
+  during a run, so a run no longer stops when the 5-minute access expires.
+  One call is still limited to 120 seconds, so a `start_case_review` that
+  takes longer than that still fails until submission is made asynchronous.
+  The sign-in to a plain-http (development) Editorial MCP is never kept, so
+  it lasts one run. The Pi launcher is unchanged and keeps its token variable.
+- In a sandboxed shell the command signs in once per run and keeps nothing,
+  and it reaches the newsroom through the shell's proxy when run as the case
+  status now gives it (`NODE_USE_ENV_PROXY=1 node ...`).
+- Sign-in failures exit with code 4 and say what happened; a service that
+  cannot be used, or whose sign-in is not set up as expected, exits with 5.
+- A review page that cannot be opened no longer leaves the submission
+  pending in this command: it completes, and the notice points the member to
+  the newsroom's home page. On a headless Linux computer this is a change:
+  such a run used to stay pending.
+- `docs/newsroom-editorial-mcp.md` describes the sign-in, its behaviour in a
+  sandbox and its limits.
+
 ### Fixed — Spotlight runs on Windows past the first review
 
 - Case storage used directory-descriptor calls that Windows does not have, so

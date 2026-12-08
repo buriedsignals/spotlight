@@ -5,6 +5,15 @@
 // handler, or the default below. Like the contract's server, it issues every
 // id (create_ids), refuses a case id or a batch id it already holds, lists its
 // tools (tools/list), and answers 404 on a session it ended.
+//
+// With `oauth`, it is also its own authorization server, as Field Press is
+// (a FastMCP OAuth proxy): protected-resource and authorization-server
+// metadata, /mcp/authorize, /mcp/token with real refresh rotation, and an MCP
+// that accepts only the access tokens it issued. Its metadata, its 401
+// headers and its token errors are the answers recorded from a real Field
+// Press server (fixtures/field-press-oauth.json), with the address replaced.
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -15,9 +24,68 @@ import type { AddressInfo } from 'node:net';
 export type ToolAnswer = Record<string, unknown> | { isError: true; text: string } | { rejected: string[] } | { httpStatus: number } | { unstructured: string };
 export type ToolHandler = (args: Record<string, unknown>, index: number) => ToolAnswer;
 
+// How the fake answers /mcp/authorize: a redirect with a code, or with
+// `access_denied`. A Deny the browser remembered ('silent-deny') looks the
+// same on the wire: the denial arrives with no page shown.
+export type FakeConsent = 'approve' | 'deny' | 'silent-deny';
+
+export type FakeOAuthOptions = {
+	clientId?: string;
+	consent?: FakeConsent;
+	// The access token's lifetime in seconds; null leaves `expires_in` out.
+	expiresIn?: number | null;
+	noRefreshToken?: boolean;
+	tokenType?: string;
+};
+
+export type FakeOAuth = {
+	clientId: string;
+	issuer: string;
+	resource: string;
+	// Every secret issued: codes, access tokens, refresh tokens.
+	secrets: string[];
+	// Each token request's grant type, in order.
+	grants: string[];
+	// How many times /mcp/authorize was asked.
+	authorizations: number;
+	// From now on: the consent answer, the token lifetime, or a failing token
+	// endpoint ('invalid_client' as recorded, 'unavailable' for HTTP 503).
+	set(switches: { consent?: FakeConsent; expiresIn?: number | null; noRefreshToken?: boolean; tokenFailure?: 'invalid_client' | 'unavailable' | undefined }): void;
+	// Server-side expiry: every access token issued so far is refused, while
+	// the client still thinks it valid.
+	expireAccessTokens(): void;
+	// Every refresh token issued so far is dead (`invalid_grant`).
+	revokeRefreshTokens(): void;
+	// Refresh grants wait from now on, until the returned function is called.
+	holdRefresh(): () => void;
+	// Whether the service would still accept this refresh token.
+	accepts(refreshToken: string): boolean;
+	// Signs in out of band, as an earlier run would have: a refresh token.
+	issueRefreshToken(): string;
+};
+
+export const FAKE_CLIENT_ID = 'https://newsroom.example/oauth/spotlight-harness.json';
+
+// What a browser does with the sign-in address: follows /mcp/authorize to the
+// loopback callback. Returns the callback's answer.
+export async function followSignIn(address: string): Promise<{ status: number; text: string }> {
+	const authorize = await fetch(address, { redirect: 'manual' });
+	const location = authorize.headers.get('location');
+	if (!location) throw new Error(`the fake authorization server refused the sign-in (HTTP ${authorize.status}): ${await authorize.text()}`);
+	const callback = await fetch(location, { redirect: 'manual' });
+	return { status: callback.status, text: await callback.text() };
+}
+
+type Recorded = { status: number; headers: Record<string, string>; body: unknown };
+const FIXTURE_SERVER = 'http://127.0.0.1:8000';
+
 export type FakeEditorial = {
 	url: string;
 	token: string;
+	// Set in OAuth mode.
+	oauth?: FakeOAuth;
+	// The review address the service answers with.
+	reviewUrl: string;
 	calls: Array<{ tool: string; args: Record<string, unknown>; authorization: string | undefined }>;
 	// Every HTTP request (initialize and notifications included).
 	requests: Array<{ method: string; authorization: string | undefined }>;
@@ -36,12 +104,12 @@ export const FAKE_REVIEW_URL = 'https://editorial.newsroom.example/cases/case/ba
 // What the service holds: the cases registered and the batches stored.
 type Held = { cases: Map<string, string>; batches: Map<string, string>; issued: number };
 
-function defaults(held: Held): Record<string, ToolHandler> {
+function defaults(held: Held, reviewUrl: () => string): Record<string, ToolHandler> {
 	const missing = (what: string) => ({ isError: true as const, text: `no such ${what}` });
 	const caseInfo = (id: string) => ({ id, name: held.cases.get(id), organization_id: '00000000-0000-4000-8000-0000000000aa', batch_infos: [] });
 	const batchInfo = (id: string) => ({ id, case_id: held.batches.get(id), status: 'submitted', created_by: 'journalist@newsroom.example', submitted_at: '2026-11-11T10:00:00Z' });
 	// The status read carries the review address too (fieldpress-app #42).
-	const batchStatus = (id: string) => ({ ...batchInfo(id), review_url: FAKE_REVIEW_URL });
+	const batchStatus = (id: string) => ({ ...batchInfo(id), review_url: reviewUrl() });
 	return {
 		create_ids: (args) => ({ result: Array.from({ length: Number(args.count) }, () => `00000000-0000-4000-8000-${String((held.issued += 1)).padStart(12, '0')}`) }),
 		register_case: (args) => {
@@ -56,7 +124,7 @@ function defaults(held: Held): Record<string, ToolHandler> {
 			if (held.batches.has(request.batch_id)) return { rejected: [`batch_id: batch ${request.batch_id} was already submitted`] };
 			return {
 				batch: { batch_info: { ...batchInfo(request.batch_id), case_id: request.case_id }, records: {} },
-				review_url: FAKE_REVIEW_URL,
+				review_url: reviewUrl(),
 				warnings: [],
 				integrity_status: 'passed',
 				decision_check_status: 'not_implemented',
@@ -80,7 +148,10 @@ async function readBody(request: IncomingMessage): Promise<string> {
 
 export async function startFakeEditorial(
 	// `unlisted`: tools the service does not offer (left out of tools/list).
-	options: { token?: string; handlers?: Record<string, ToolHandler>; sse?: boolean; redirectTo?: string; answerId?: string; unlisted?: string[] } = {},
+	// `onCall`: runs before a tool call is answered.
+	// `reviewOnOrigin`: the review address is on the service's own origin, as a
+	// real newsroom's is (FAKE_REVIEW_URL is off it). `oauth`: see the top.
+	options: { token?: string; handlers?: Record<string, ToolHandler>; sse?: boolean; redirectTo?: string; answerId?: string; unlisted?: string[]; reviewOnOrigin?: boolean; oauth?: FakeOAuthOptions; onCall?: (tool: string, index: number) => void } = {},
 ): Promise<FakeEditorial> {
 	const token = options.token ?? 'newsroom-editorial-token-123';
 	const calls: FakeEditorial['calls'] = [];
@@ -91,10 +162,147 @@ export async function startFakeEditorial(
 	let sessions = 0;
 	const ended = new Set<string>();
 	const held: Held = { cases: new Map(), batches: new Map(), issued: 0 };
-	const DEFAULTS = defaults(held);
+	let origin = '';
+	const reviewUrl = () => (options.reviewOnOrigin ? `${origin}/cases/case/batches/batch/review?cap=review-capability-secret` : FAKE_REVIEW_URL);
+	const DEFAULTS = defaults(held, reviewUrl);
+
+	// ── OAuth mode ──
+	const oauthOptions = options.oauth;
+	const recorded = oauthOptions
+		? (JSON.parse(readFileSync(new URL('./fixtures/field-press-oauth.json', import.meta.url), 'utf8')) as Record<string, Record<string, Recorded> & Recorded>)
+		: undefined;
+	// A recorded answer, with the recording server's address replaced by this one's.
+	const replay = (response: ServerResponse, answer: Recorded) => {
+		const here = (value: unknown) => JSON.parse(JSON.stringify(value ?? null).split(FIXTURE_SERVER).join(origin)) as unknown;
+		const body = typeof answer.body === 'string' ? answer.body : JSON.stringify(here(answer.body));
+		response.writeHead(answer.status, here(answer.headers) as Record<string, string>).end(body);
+	};
+	const switches = {
+		consent: oauthOptions?.consent ?? ('approve' as FakeConsent),
+		expiresIn: oauthOptions?.expiresIn === undefined ? 300 : oauthOptions.expiresIn,
+		noRefreshToken: oauthOptions?.noRefreshToken ?? false,
+		tokenFailure: undefined as 'invalid_client' | 'unavailable' | undefined,
+	};
+	const secrets: string[] = [];
+	const grants: string[] = [];
+	const codes = new Map<string, { challenge: string; redirectUri: string }>();
+	const accessTokens = new Set<string>();
+	const refreshTokens = new Set<string>();
+	let held_refresh: Promise<void> | undefined;
+	let serial = 0;
+	const issue = (kind: string, into?: Set<string>) => {
+		const value = `fake-${kind}-${(serial += 1)}.${randomBytes(18).toString('base64url')}`;
+		secrets.push(value);
+		into?.add(value);
+		return value;
+	};
+	const oauth: FakeOAuth | undefined = oauthOptions && {
+		clientId: oauthOptions.clientId ?? FAKE_CLIENT_ID,
+		issuer: '',
+		resource: '',
+		secrets,
+		grants,
+		authorizations: 0,
+		set: (next) => void Object.assign(switches, next),
+		expireAccessTokens: () => accessTokens.clear(),
+		revokeRefreshTokens: () => refreshTokens.clear(),
+		holdRefresh: () => {
+			let release: () => void = () => undefined;
+			held_refresh = new Promise<void>((done) => (release = done));
+			return () => {
+				held_refresh = undefined;
+				release();
+			};
+		},
+		accepts: (refreshToken) => refreshTokens.has(refreshToken),
+		issueRefreshToken: () => issue('refresh', refreshTokens),
+	};
+	// Answers an OAuth request; false when the request is the MCP's.
+	const answerOAuth = async (request: IncomingMessage, response: ServerResponse): Promise<boolean> => {
+		if (!oauth || !recorded) return false;
+		const url = new URL(request.url ?? '/', origin);
+		const prm = recorded.protected_resource[url.pathname];
+		if (prm) return replay(response, prm), true;
+		const metadata = recorded.authorization_server[url.pathname];
+		if (metadata) return replay(response, metadata), true;
+		if (url.pathname === '/mcp/authorize') {
+			oauth.authorizations += 1;
+			const query = url.searchParams;
+			const redirectUri = query.get('redirect_uri') ?? '';
+			const sound =
+				query.get('response_type') === 'code' && query.get('client_id') === oauth.clientId && /^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(redirectUri) &&
+				query.get('code_challenge_method') === 'S256' && /^[A-Za-z0-9_-]{43}$/.test(query.get('code_challenge') ?? '') && query.get('resource') === oauth.resource && !!query.get('state');
+			if (!sound) {
+				response.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_request', error_description: 'the fake refuses this authorization request' }));
+				return true;
+			}
+			const back = new URL(redirectUri);
+			if (switches.consent === 'approve') {
+				const code = issue('code');
+				codes.set(code, { challenge: query.get('code_challenge')!, redirectUri });
+				back.searchParams.set('code', code);
+			} else {
+				back.searchParams.set('error', 'access_denied');
+			}
+			back.searchParams.set('state', query.get('state')!);
+			back.searchParams.set('iss', oauth.issuer);
+			response.writeHead(302, { location: back.href }).end();
+			return true;
+		}
+		if (url.pathname === '/mcp/token') {
+			const form = new URLSearchParams(await readBody(request));
+			const grant = form.get('grant_type') ?? '';
+			grants.push(grant);
+			// The PKCE verifier is a secret of the run too.
+			if (form.get('code_verifier')) secrets.push(form.get('code_verifier')!);
+			if (grant === 'refresh_token' && held_refresh) await held_refresh;
+			if (switches.tokenFailure === 'unavailable') {
+				response.writeHead(503, { 'content-type': 'text/plain' }).end('the service is unavailable');
+				return true;
+			}
+			if (switches.tokenFailure === 'invalid_client' || form.get('client_id') !== oauth.clientId) return replay(response, recorded.token_unknown_client), true;
+			if (form.get('resource') !== oauth.resource) return replay(response, recorded.token_bad_code), true;
+			if (grant === 'authorization_code') {
+				const code = codes.get(form.get('code') ?? '');
+				codes.delete(form.get('code') ?? '');
+				const verified = code && code.redirectUri === form.get('redirect_uri') && createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url') === code.challenge;
+				if (!verified) return replay(response, recorded.token_bad_code), true;
+			} else if (grant === 'refresh_token') {
+				// Rotation: a refresh token serves once.
+				if (!refreshTokens.delete(form.get('refresh_token') ?? '')) return replay(response, recorded.token_refresh_reused), true;
+			} else {
+				return replay(response, recorded.token_bad_code), true;
+			}
+			const tokens = {
+				access_token: issue('access', accessTokens),
+				token_type: oauthOptions?.tokenType ?? 'Bearer',
+				...(switches.expiresIn === null ? {} : { expires_in: switches.expiresIn }),
+				...(switches.noRefreshToken ? {} : { refresh_token: issue('refresh', refreshTokens) }),
+				scope: 'openid profile email offline_access',
+			};
+			response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(tokens));
+			return true;
+		}
+		return false;
+	};
+
 	const server: Server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+		if (await answerOAuth(request, response)) return;
 		const raw = await readBody(request);
 		const authorization = request.headers.authorization;
+		if (oauth && recorded) {
+			// As recorded: a GET is refused before the sign-in is looked at, and
+			// a missing or unknown token gets the challenge.
+			if (request.method !== 'POST') return void replay(response, recorded.mcp_without_token['GET /mcp/']);
+			if (!authorization) {
+				requests.push({ method: 'unauthenticated', authorization });
+				return void replay(response, recorded.mcp_without_token['POST /mcp/']);
+			}
+			if (!accessTokens.has(authorization.replace(/^Bearer /, ''))) {
+				requests.push({ method: 'refused', authorization });
+				return void replay(response, recorded.mcp_with_bad_token);
+			}
+		}
 		let message: { id?: string; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
 		try {
 			message = JSON.parse(raw);
@@ -107,7 +315,7 @@ export async function startFakeEditorial(
 			response.writeHead(307, { location: options.redirectTo }).end();
 			return;
 		}
-		if (revoked || authorization !== `Bearer ${token}`) {
+		if (revoked || (!oauth && authorization !== `Bearer ${token}`)) {
 			response.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer error="invalid_token"' });
 			response.end(JSON.stringify({ error: `token ${authorization ?? ''} is not valid` }));
 			return;
@@ -130,6 +338,7 @@ export async function startFakeEditorial(
 			calls.push({ tool, args, authorization });
 			const index = counts.get(tool) ?? 0;
 			counts.set(tool, index + 1);
+			options.onCall?.(tool, index);
 			const handler = options.handlers?.[tool] ?? DEFAULTS[tool];
 			let answer: ToolAnswer = handler ? handler(args, index) : { isError: true as const, text: `Unknown tool: '${tool}'` };
 			// A batch the service accepted is stored under its id, whoever answered.
@@ -169,9 +378,18 @@ export async function startFakeEditorial(
 	});
 	await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
 	const { port } = server.address() as AddressInfo;
+	origin = `http://127.0.0.1:${port}`;
+	if (oauth) {
+		oauth.issuer = `${origin}/`;
+		oauth.resource = `${origin}/mcp/`;
+	}
 	return {
 		url: `http://127.0.0.1:${port}/mcp`,
 		token,
+		oauth,
+		get reviewUrl() {
+			return reviewUrl();
+		},
 		calls,
 		requests,
 		callsOf: (tool) => calls.filter((call) => call.tool === tool).map((call) => call.args),
@@ -182,6 +400,10 @@ export async function startFakeEditorial(
 			for (let n = 1; n <= sessions; n += 1) ended.add(`fake-session-${n}`);
 		},
 		staged,
-		close: () => new Promise<void>((done) => server.close(() => done())),
+		close: () =>
+			new Promise<void>((done) => {
+				server.closeAllConnections();
+				server.close(() => done());
+			}),
 	};
 }

@@ -1,0 +1,306 @@
+{
+  "authorization_server": {
+    "/.well-known/oauth-authorization-server": {
+      "body": {
+        "authorization_endpoint": "http://127.0.0.1:8000/mcp/authorize",
+        "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": true,
+        "code_challenge_methods_supported": [
+          "S256"
+        ],
+        "grant_types_supported": [
+          "authorization_code",
+          "refresh_token"
+        ],
+        "issuer": "http://127.0.0.1:8000/",
+        "registration_endpoint": "http://127.0.0.1:8000/mcp/register",
+        "response_types_supported": [
+          "code"
+        ],
+        "scopes_supported": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ],
+        "token_endpoint": "http://127.0.0.1:8000/mcp/token",
+        "token_endpoint_auth_methods_supported": [
+          "none",
+          "private_key_jwt"
+        ]
+      },
+      "headers": {
+        "cache-control": "public, max-age=3600",
+        "content-type": "application/json"
+      },
+      "status": 200
+    },
+    "/.well-known/oauth-authorization-server/mcp": {
+      "body": {
+        "detail": "Not Found"
+      },
+      "headers": {
+        "content-type": "application/json"
+      },
+      "status": 404
+    },
+    "/.well-known/openid-configuration": {
+      "body": {
+        "authorization_endpoint": "http://127.0.0.1:8000/mcp/authorize",
+        "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": true,
+        "code_challenge_methods_supported": [
+          "S256"
+        ],
+        "grant_types_supported": [
+          "authorization_code",
+          "refresh_token"
+        ],
+        "issuer": "http://127.0.0.1:8000/",
+        "registration_endpoint": "http://127.0.0.1:8000/mcp/register",
+        "response_types_supported": [
+          "code"
+        ],
+        "scopes_supported": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ],
+        "token_endpoint": "http://127.0.0.1:8000/mcp/token",
+        "token_endpoint_auth_methods_supported": [
+          "none",
+          "private_key_jwt"
+        ]
+      },
+      "headers": {
+        "cache-control": "public, max-age=3600",
+        "content-type": "application/json"
+      },
+      "status": 200
+    }
+  },
+  "authorize": {
+    "location_parameters": [
+      "txn_id"
+    ],
+    "location_path": "/mcp/consent",
+    "status": 302
+  },
+  "authorize_unknown_client": {
+    "content_type": "application/json",
+    "has_location": false,
+    "status": 400
+  },
+  "callback_redirect": {
+    "parameters": [
+      "code",
+      "iss",
+      "state"
+    ],
+    "status": 302,
+    "target": "http://127.0.0.1:33418/callback"
+  },
+  "consent_denied": {
+    "parameters": {
+      "error": "access_denied",
+      "iss": "http://127.0.0.1:8000/",
+      "state": "<state>"
+    },
+    "status": 302,
+    "target": "http://127.0.0.1:33418/callback"
+  },
+  "mcp_with_bad_token": {
+    "body": {
+      "error": "invalid_token",
+      "error_description": "Authentication failed. The provided bearer token is invalid, expired, or no longer recognized by the server. To resolve: clear authentication tokens in your MCP client and reconnect. Your client should automatically re-register and obtain new tokens."
+    },
+    "headers": {
+      "content-type": "application/json",
+      "www-authenticate": "Bearer error=\"invalid_token\", error_description=\"Authentication failed. The provided bearer token is invalid, expired, or no longer recognized by the server. To resolve: clear authentication tokens in your MCP client and reconnect. Your client should automatically re-register and obtain new tokens.\", scope=\"openid profile email offline_access\", resource_metadata=\"http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp/\""
+    },
+    "status": 401
+  },
+  "mcp_without_token": {
+    "GET /mcp": {
+      "body": "Method Not Allowed",
+      "headers": {
+        "content-type": "text/plain; charset=utf-8"
+      },
+      "status": 405
+    },
+    "GET /mcp/": {
+      "body": "Method Not Allowed",
+      "headers": {
+        "content-type": "text/plain; charset=utf-8"
+      },
+      "status": 405
+    },
+    "POST /mcp": {
+      "body": "",
+      "headers": {
+        "www-authenticate": "Bearer scope=\"openid profile email offline_access\", resource_metadata=\"http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp/\""
+      },
+      "status": 401
+    },
+    "POST /mcp/": {
+      "body": "",
+      "headers": {
+        "www-authenticate": "Bearer scope=\"openid profile email offline_access\", resource_metadata=\"http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp/\""
+      },
+      "status": 401
+    }
+  },
+  "protected_resource": {
+    "/.well-known/oauth-protected-resource": {
+      "body": {
+        "detail": "Not Found"
+      },
+      "headers": {
+        "content-type": "application/json"
+      },
+      "status": 404
+    },
+    "/.well-known/oauth-protected-resource/mcp": {
+      "body": "",
+      "headers": {
+        "location": "http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp/"
+      },
+      "status": 307
+    },
+    "/.well-known/oauth-protected-resource/mcp/": {
+      "body": {
+        "authorization_servers": [
+          "http://127.0.0.1:8000/"
+        ],
+        "bearer_methods_supported": [
+          "header"
+        ],
+        "resource": "http://127.0.0.1:8000/mcp/",
+        "scopes_supported": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ]
+      },
+      "headers": {
+        "cache-control": "public, max-age=3600",
+        "content-type": "application/json"
+      },
+      "status": 200
+    }
+  },
+  "recorded_from": {
+    "client_registration": "dcr",
+    "fastmcp": "4.1.0",
+    "server": "http://127.0.0.1:8000"
+  },
+  "token_bad_code": {
+    "body": {
+      "error": "invalid_grant",
+      "error_description": "authorization code does not exist"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  },
+  "token_code_exchange": {
+    "body": {
+      "access_token": {
+        "jwt_segments": 3,
+        "keychain_safe_charset": true,
+        "length": 415
+      },
+      "expires_in": 300,
+      "refresh_token": {
+        "jwt_segments": 3,
+        "keychain_safe_charset": true,
+        "length": 444
+      },
+      "scope": "openid profile email offline_access",
+      "token_type": "Bearer"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 200
+  },
+  "token_code_reused": {
+    "body": {
+      "error": "invalid_grant",
+      "error_description": "authorization code does not exist"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  },
+  "token_refresh": {
+    "body": {
+      "access_token": {
+        "jwt_segments": 3,
+        "keychain_safe_charset": true,
+        "length": 415
+      },
+      "expires_in": 300,
+      "refresh_token": {
+        "jwt_segments": 3,
+        "keychain_safe_charset": true,
+        "length": 444
+      },
+      "scope": "openid profile email offline_access",
+      "token_type": "Bearer"
+    },
+    "rotated": true,
+    "status": 200
+  },
+  "token_refresh_garbage": {
+    "body": {
+      "error": "invalid_grant",
+      "error_description": "refresh token does not exist"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  },
+  "token_refresh_reused": {
+    "body": {
+      "error": "invalid_grant",
+      "error_description": "refresh token does not exist"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  },
+  "token_unknown_client": {
+    "body": {
+      "error": "invalid_client",
+      "error_description": "Invalid client_id"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  },
+  "token_unknown_dcr_client": {
+    "body": {
+      "error": "invalid_client",
+      "error_description": "Invalid client_id"
+    },
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "status": 401
+  }
+}

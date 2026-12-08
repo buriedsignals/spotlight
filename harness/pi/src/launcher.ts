@@ -23,7 +23,7 @@ import {
 	stopsTheNewsroomCase,
 	submitCase,
 } from './editorial.ts';
-import type { EditorialClient, RunPackage } from './editorial.ts';
+import type { EditorialClient, ReviewOpening, RunPackage } from './editorial.ts';
 import { openInBrowser } from '../../review/session.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { LEGACY_MARKERS, readPageChars, writeConfined } from './tools/case-files.ts';
@@ -231,17 +231,17 @@ function packageRunner(harness: Harness): RunPackage {
 // The newsroom's review page opens in the member's browser, as open_review
 // opens the local one; its address goes nowhere else, and only an address on
 // one of the newsroom's own endpoints is opened.
-function reviewOpener(harness: Harness): (url: string) => Promise<boolean> {
+function reviewOpener(harness: Harness): (url: string) => Promise<ReviewOpening> {
 	return async (url) => {
 		if (!isAllowedOrigin(harness.config.newsroomOrigins, url)) {
 			harness.log('the newsroom review address is not on one of the newsroom\'s endpoints; it was not opened');
-			return false;
+			return 'refused';
 		}
 		// The opener sees the system basics and the desktop session, never the
 		// launcher's tokens, whatever their variable names.
 		const env = programEnv(process.env, DESKTOP_ENV);
 		if (!(await openInBrowser(url, { env })).ok) throw new Error('the newsroom review page could not be opened; the submission stays pending and is resumed at the next start');
-		return true;
+		return 'opened';
 	};
 }
 

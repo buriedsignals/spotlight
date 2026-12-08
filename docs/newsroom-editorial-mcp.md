@@ -183,24 +183,138 @@ two things change at Ingest:
   field. It appears only on a newsroom-mode install, so the skills stay the
   solo steps and a solo install reads nothing more.
 - After the member requested ingestion, the agent runs
-  `node harness/pi/src/newsroom-submit.ts {CASE_DIR}`. It registers the case
-  if needed, sends the approved batch and records the receipts with the same
+  `NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-submit.ts {CASE_DIR}`
+  in the background and watches its output. It registers the case if
+  needed, sends the approved batch and records the receipts with the same
   code the launcher runs. The batch goes from the journalist's computer to
   the newsroom's service and does not pass through a model.
 
-The command reads `SPOTLIGHT_EDITORIAL_MCP_URL` and
-`SPOTLIGHT_EDITORIAL_MCP_TOKEN`. It prints the outcome without the review
-address, and exits 0 (submitted), 3 (the newsroom refused the batch), 4 (the
-sign-in is no longer valid), 5 (the service could not be used) or 2.
+The command reads two settings:
 
-The limits of this runtime are its own. The investigation and the analyst's
-proposal run on the app's model, which the newsroom does not operate. An
-agent with a shell can read what a shell can read, the sign-in token
-included, so the token and the review address are kept from the model by
-convention there, not by construction. The Pi harness, where no model
-process has a shell or the token, is the runtime for a case that needs
-those guarantees. The read tools (`search_knowledge` and the others) are
-not wired into this runtime.
+- `SPOTLIGHT_EDITORIAL_MCP_URL`: the newsroom's Editorial MCP.
+- `SPOTLIGHT_EDITORIAL_MCP_CLIENT_ID`: Spotlight's client ID at the newsroom,
+  an https address the newsroom gives out (a Client ID Metadata Document it
+  serves). There is no default.
+
+It prints the outcome as one JSON object, without the review address, and
+exits with one of these codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Submitted. A `notice` in the outcome is for the member. |
+| 3 | The newsroom refused the batch; the reasons are in the outcome. |
+| 4 | The sign-in did not happen: denied, not completed in time, or no port free; or the newsroom refused the signed-in account (HTTP 403); or the sign-in was lost a second time in one run. |
+| 5 | The newsroom's service could not be used, or its sign-in is not set up as Spotlight expects. |
+| 2 | Anything else, such as a missing setting. Nothing was sent. |
+
+The command needs Node 22.19 or later and no `npm install`.
+
+### Sign-in
+
+The command signs in to the newsroom itself, with standard MCP OAuth
+(authorization code with PKCE, as a public client). It does not read
+`SPOTLIGHT_EDITORIAL_MCP_TOKEN`, and the agent never handles a token.
+
+- **First run.** The command prints one line on stderr,
+  `SPOTLIGHT_SIGN_IN_URL: <address>`, tries to open that address in the
+  member's browser, and waits up to 5 minutes. The next line says whether a
+  browser was opened. If one was, the member needs the address only if no
+  sign-in page appeared: once the sign-in is done, the address no longer
+  works. The agent passes the address to the member. The member signs in at the newsroom; the browser then
+  returns to the command on `127.0.0.1`, port 47613 (47614 if that is
+  busy), and the command goes on.
+- **Later runs.** On macOS the command keeps the sign-in in the login
+  keychain (item "Spotlight Editorial MCP") and renews it by itself, so
+  later runs open no browser while the newsroom's sign-in lasts (up to
+  8 hours at Field Press). Runs at the same time share it safely. On Linux
+  and Windows the sign-in lasts for one run. The sign-in to a
+  plain-http (development) Editorial MCP is never kept, so it lasts one run.
+- **During a run.** Access is renewed before it expires and once more if
+  the newsroom refuses it, so a run does not stop when access expires. One
+  call is still limited to 120 seconds.
+- **When the newsroom no longer accepts the stored sign-in** (expired or
+  revoked), the run asks for one browser sign-in again.
+- **A denied sign-in.** The newsroom remembers a Deny for the browser. The
+  next sign-in then fails with no page shown; clearing the newsroom site's
+  cookies in that browser resets it.
+
+The newsroom's server must publish OAuth protected-resource metadata for
+the MCP and authorization-server metadata on the same origin, support PKCE
+S256 and Client ID Metadata Documents, and keep its authorization and
+token endpoints on that origin. The command checks each of these and stops
+with exit code 5 if one fails.
+
+### In a sandboxed shell
+
+Some hosts run the agent's commands in a sandbox (Claude Code does). Three
+things differ there:
+
+- **The keychain can be read but not written.** The command then does not
+  use the stored sign-in at all, so it cannot spoil it for runs outside the
+  sandbox. It signs in once per run, keeps that sign-in in memory and says
+  so. Running the command outside the sandbox avoids the repeated sign-in.
+- **The network goes through a proxy.** `NODE_USE_ENV_PROXY=1` makes Node
+  use it (Node 22.21 or later; it changes nothing in a shell without a
+  proxy). The newsroom's host must also be on the sandbox's network
+  allowlist. If the service cannot be reached, the command stops with exit
+  code 5, sends nothing and says which of the two to change. A plain-http
+  server on a loopback address (development) is never sent through a proxy:
+  when Node is told to use the proxy variables and an http proxy is set,
+  the command refuses to start unless every `NO_PROXY` variable that is set
+  (`NO_PROXY` and `no_proxy`) names that host exactly, an IPv6 address in
+  brackets (`[::1]`). Its sign-in is also never stored: it lasts one run.
+- **No browser can be opened.** The sign-in address is always printed, so
+  the member opens it themselves. If the review page cannot be opened after
+  the batch is sent, the submission still completes, and the notice tells
+  the member to open the newsroom's home page and open the case's review
+  from the case list there. The review address itself is never printed.
+
+A host that cannot run a command in the background shows the sign-in
+address only when the command ends. There the sign-in works only if the
+browser opens by itself; otherwise the member runs the command in their own
+terminal.
+
+### Sign-in limits
+
+What this sign-in does not protect against:
+
+- **The agent can read the stored sign-in.** The agent runs commands as the
+  member, so it could read the keychain item on purpose. Spotlight keeps
+  the sign-in out of the agent's way: it is never in the environment, in a
+  command's arguments, in output or in the case. What the agent may run is
+  the host's boundary, not Spotlight's.
+- **A program that takes the sign-in port.** The port is fixed, so that the
+  newsroom can skip its consent screen for a browser that approved
+  Spotlight before. Another program on the computer that listens on port
+  47613 (another user's process, a container, a sandboxed app), together
+  with one click by the member on a crafted sign-in link in a mail, a chat
+  or a document, could then obtain a sign-in as the member with no screen
+  shown. A link on a web page does not work for this: the newsroom shows
+  the consent screen for it. This is accepted for the prototype and is to
+  be decided again before real newsroom material is handled.
+- **The sign-in link is visible while a sign-in waits.** It appears in the
+  agent's transcript and in the arguments of the command that opens the
+  browser. It holds no secret. Someone on the same computer during those
+  minutes, who has an account at the same newsroom, could complete the
+  sign-in as themselves; the case would then be submitted under their
+  account, inside the same newsroom.
+- **What Spotlight relies on the newsroom's service for:** showing its
+  consent screen to a request that comes from another site's page (tested
+  in Field Press), replacing the stored sign-in each time it is renewed so
+  that a copied one stops working, and running production on a host under
+  a domain the newsroom controls.
+- **The newsroom's host must be on a sandbox's network allowlist**, or the
+  command cannot reach it from a sandboxed shell.
+
+### Limits of this runtime
+
+The investigation and the analyst's proposal run on the app's model, which
+the newsroom does not operate. An agent with a shell can read what a shell
+can read, so the sign-in and the review address are kept from the model by
+convention there, not by construction (see "Sign-in limits"). The Pi
+harness, where no model process has a shell or the token, is the runtime
+for a case that needs those guarantees. The read tools (`search_knowledge`
+and the others) are not wired into this runtime.
 
 ## What stays out of open-source Spotlight
 

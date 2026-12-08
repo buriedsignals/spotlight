@@ -1,12 +1,16 @@
-// The newsroom edition's Editorial MCP client. Only the launcher holds the
-// newsroom sign-in token and calls the Editorial MCP; pi processes reach it
-// through the launcher (IPC), so no model process ever sees the token.
+// The newsroom edition's Editorial MCP client. It gets the newsroom sign-in
+// token from a TokenSource, per request. In the Pi harness only the launcher
+// holds the token (StaticToken) and calls the Editorial MCP; pi processes
+// reach it through the launcher (IPC), so no model process ever sees the
+// token. Without the launcher, newsroom-submit.ts signs in itself
+// (OAuthSession in editorial-auth.ts) and holds the tokens in its own process.
 //
 // Transport: MCP Streamable HTTP (one POST per JSON-RPC message, a JSON or
 // SSE answer, an optional MCP-Session-Id). Every request carrying the token
 // goes only to an origin in the launch contract's newsroom allowlist; a
-// redirect is never followed. A rejected or expired token (HTTP 401 or 403)
-// is a plain stop with no fallback, and so is a service that cannot be used
+// redirect is never followed. After an HTTP 401 the source may renew the token
+// once; a token still rejected (or HTTP 403) is a plain stop with no fallback,
+// and so is a service that cannot be used
 // (unreachable, a redirect, an HTTP or protocol error, an unreadable answer):
 // a newsroom case never goes on without the newsroom's knowledge and checks.
 // The contract the newsroom's server implements is
@@ -19,7 +23,7 @@ import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { HarnessConfig } from './config.ts';
-import { redactor } from './log.ts';
+import { Redactor } from './log.ts';
 
 export const PROTOCOL_VERSION = '2025-11-25';
 export const CASE_REFERENCE_FILE = 'data/editorial-case.json';
@@ -35,8 +39,8 @@ export const SIGN_IN_AGAIN =
 
 // HTTP 401 or 403 from the Editorial MCP: the token was revoked or expired.
 export class EditorialCredentialError extends Error {
-	constructor() {
-		super(SIGN_IN_AGAIN);
+	constructor(message: string = SIGN_IN_AGAIN) {
+		super(message);
 	}
 }
 export const NEWSROOM_UNAVAILABLE =
@@ -47,6 +51,15 @@ export const NEWSROOM_UNAVAILABLE =
 export class EditorialError extends Error {}
 // A request the harness would not send: off the allowlist, or a redirect.
 export class EditorialRefused extends EditorialError {}
+// HTTP 401 for a token the source had just renewed: signing in again would
+// not help, so it is the service that cannot be used, not the sign-in.
+export const SIGN_IN_NOT_ACCEPTED =
+	'the newsroom does not accept Spotlight\'s sign-in: a token it had just issued was refused (a configuration or audience mismatch on the newsroom\'s side). Nothing more was sent';
+export class EditorialSignInNotAccepted extends EditorialError {
+	constructor() {
+		super(SIGN_IN_NOT_ACCEPTED);
+	}
+}
 // The tool itself answered with an error (isError): a normal outcome the
 // model reads, such as an unknown record id. The service is working.
 export class EditorialToolError extends Error {}
@@ -86,9 +99,44 @@ export function assertNewsroomDestination(origins: readonly string[], url: strin
 
 type Fetch = typeof fetch;
 
+// Where the client gets the access token, per request.
+export interface TokenSource {
+	// The current access token; a source that signs in or refreshes does so
+	// first.
+	token(signal?: AbortSignal): Promise<string>;
+	// Called after an HTTP 401 for `sent`. `challenge` is the answer's
+	// WWW-Authenticate header. A new token, or nothing when the source cannot
+	// renew.
+	renew(sent: string, challenge: string | undefined, signal?: AbortSignal): Promise<string | undefined>;
+	// Every secret the source handles is added here; the client scrubs with it.
+	readonly redactor: Redactor;
+}
+
+// One fixed token, as the launcher gets from its environment. It cannot renew.
+export class StaticToken implements TokenSource {
+	readonly redactor: Redactor;
+	readonly #token: string;
+
+	constructor(token: string, redactor: Redactor = new Redactor()) {
+		this.#token = token;
+		this.redactor = redactor;
+		redactor.add(token);
+	}
+
+	async token(): Promise<string> {
+		return this.#token;
+	}
+
+	async renew(): Promise<undefined> {
+		return undefined;
+	}
+}
+
 export type EditorialClientOptions = {
 	url: string;
-	token: string;
+	// Shorthand for `tokenSource: new StaticToken(token)`. One of the two is given.
+	token?: string;
+	tokenSource?: TokenSource;
 	origins: readonly string[];
 	// Every other secret the launcher holds (route tokens, tool keys): scrubbed
 	// from every answer, like the token.
@@ -147,23 +195,33 @@ function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> 
 }
 
 export class EditorialClient {
-	readonly #options: Required<Omit<EditorialClientOptions, 'fetchImpl' | 'secrets'>> & { fetchImpl: Fetch };
-	readonly #redact: (text: string) => string;
+	readonly #options: { url: string; origins: readonly string[]; timeoutMs: number; fetchImpl: Fetch };
+	readonly #source: TokenSource;
 	#session: string | undefined;
 	#ready: Promise<void> | undefined;
+	// Renewals in flight, by the token that was refused: concurrent requests
+	// refused with one token share one renewal.
+	readonly #renewing = new Map<string, Promise<string | undefined>>();
 
 	constructor(options: EditorialClientOptions) {
-		this.#options = { ...options, timeoutMs: options.timeoutMs ?? 120_000, fetchImpl: options.fetchImpl ?? fetch };
-		this.#redact = redactor([options.token, ...(options.secrets ?? [])]);
+		this.#options = { url: options.url, origins: options.origins, timeoutMs: options.timeoutMs ?? 120_000, fetchImpl: options.fetchImpl ?? fetch };
+		this.#source = options.tokenSource ?? new StaticToken(options.token ?? '');
+		for (const secret of options.secrets ?? []) this.#source.redactor.add(secret);
 		assertNewsroomDestination(options.origins, options.url);
 	}
 
-	// No secret the launcher holds appears in what this client reports or
-	// returns, even when a server echoes it back: this is the one scrub point
-	// for answers, errors and the receipts made from them. config.ts refuses
-	// short tokens.
+	// No secret the holder of the token has appears in what this client
+	// reports or returns, even when a server echoes it back: this is the one
+	// scrub point for answers, errors and the receipts made from them. It reads
+	// the source's live set, so a token obtained mid-run is covered too.
+	// config.ts refuses short tokens.
 	#clean(text: string): string {
-		return this.#redact(text);
+		return this.#source.redactor.redact(text);
+	}
+
+	// The origin of the Editorial MCP, where the newsroom's home page lives.
+	get origin(): string {
+		return new URL(this.#options.url).origin;
 	}
 
 	// What the harness passes on from an answer (to a model, the case, a
@@ -207,9 +265,22 @@ export class EditorialClient {
 		return new EditorialError(`the Editorial MCP could not be reached: ${this.#said((error as Error).message)}`);
 	}
 
-	async #post(message: Record<string, unknown>, signal?: AbortSignal): Promise<{ status: number; body: string; type: string; session?: string; sent?: string }> {
-		const { url, token, origins, timeoutMs, fetchImpl } = this.#options;
+	#renew(refused: string, challenge: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
+		let renewal = this.#renewing.get(refused);
+		if (!renewal) {
+			renewal = this.#source.renew(refused, challenge, signal).finally(() => this.#renewing.delete(refused));
+			this.#renewing.set(refused, renewal);
+		}
+		return untilAborted(renewal, signal);
+	}
+
+	// `renewed`: the token the source gave after an HTTP 401, for the one resend.
+	async #post(message: Record<string, unknown>, signal?: AbortSignal, renewed?: string): Promise<{ status: number; body: string; type: string; session?: string; sent?: string }> {
+		const { url, origins, timeoutMs, fetchImpl } = this.#options;
 		assertNewsroomDestination(origins, url);
+		// The request's own time starts once the token is in hand: a sign-in
+		// the source needs first does not use it up.
+		const token = renewed ?? (await this.#source.token(signal));
 		const headers: Record<string, string> = {
 			authorization: `Bearer ${token}`,
 			accept: 'application/json, text/event-stream',
@@ -234,7 +305,14 @@ export class EditorialClient {
 		if (response.status >= 300 && response.status < 400) {
 			throw new EditorialRefused('refused: the Editorial MCP answered with a redirect; Spotlight does not follow it with the newsroom token');
 		}
-		if (response.status === 401 || response.status === 403) throw new EditorialCredentialError();
+		if (response.status === 401) {
+			await response.body?.cancel().catch(() => undefined);
+			if (renewed) throw new EditorialSignInNotAccepted();
+			const next = await this.#renew(token, response.headers.get('www-authenticate') ?? undefined, signal);
+			if (!next) throw new EditorialCredentialError();
+			return this.#post(message, signal, next);
+		}
+		if (response.status === 403) throw new EditorialCredentialError();
 		let body: string;
 		try {
 			body = await readCapped(response);
@@ -267,7 +345,7 @@ export class EditorialClient {
 			return this.#request(method, params, signal, true);
 		}
 		if (answer.status < 200 || answer.status >= 300) {
-			throw new EditorialError(`the Editorial MCP answered HTTP ${answer.status}: ${this.#said(answer.body.slice(0, 500))}`);
+			throw new EditorialError(`the Editorial MCP answered HTTP ${answer.status}: ${this.#said(answer.body).slice(0, 500)}`);
 		}
 		if (method === 'initialize' && answer.session) this.#session = answer.session;
 		let message: JsonRpcResponse | undefined;
@@ -531,12 +609,15 @@ export type SubmitDeps = {
 	runPackage: RunPackage;
 	// Opens the newsroom's review page in the member's browser. The address
 	// is the member's capability: it is never returned, stored or shown to a
-	// model process. False: refused, not on the newsroom's endpoints. It
-	// rejects when the page could not be opened, which leaves the submission
-	// pending.
-	openReview(url: string): Promise<boolean>;
+	// model process. 'refused' (or false): not on the newsroom's endpoints.
+	// 'failed': on them, but no browser could be started; the submission
+	// completes and the member is pointed to the newsroom's home page. An
+	// opener that rejects instead leaves the submission pending (the launcher).
+	openReview(url: string): Promise<ReviewOpening | boolean>;
 	signal?: AbortSignal;
 };
+
+export type ReviewOpening = 'opened' | 'refused' | 'failed';
 
 export type SubmitOutcome =
 	| { state: 'blocked'; errors: string[] }
@@ -546,6 +627,9 @@ const REVIEW_ADDRESS_REFUSED =
 	'the case was submitted, but the newsroom returned a review address outside the newsroom\'s allowed endpoints, so Spotlight did not open it. Open the review in the newsroom\'s own tool.';
 const REVIEW_ADDRESS_LOST =
 	'the newsroom returned no review address for this batch. Open the review in the newsroom\'s own tool.';
+
+const REVIEW_PAGE_NOT_OPENED = (home: string) =>
+	`the case was submitted, but the review page could not be opened in a browser from here. Open the newsroom's home page, ${home}, and open this case's review from the case list there.`;
 
 // A submission a crash left between its recorded intent and its outcome.
 export async function pendingSubmission(runPackage: RunPackage, caseDir: string): Promise<boolean> {
@@ -611,16 +695,21 @@ export async function submitCase(deps: SubmitDeps): Promise<SubmitOutcome> {
 	// marked complete: if opening fails, the intent stays pending. An address
 	// off the newsroom's endpoints is refused for good, so it completes
 	// (pending would hold the case forever) and the member is told where the
-	// review is.
-	const opened = address ? await deps.openReview(address) : false;
-	const notice = opened ? undefined : address ? REVIEW_ADDRESS_REFUSED : REVIEW_ADDRESS_LOST;
+	// review is. So does one whose opener reports that no browser could be
+	// started ('failed'): the home page lists the case's review.
+	const result = address ? await deps.openReview(address) : false;
+	const opening: ReviewOpening = result === true ? 'opened' : result === false ? 'refused' : result;
+	const opened = opening === 'opened';
+	const notice = opened ? undefined : !address ? REVIEW_ADDRESS_LOST : opening === 'failed' ? REVIEW_PAGE_NOT_OPENED(`${client.origin}/`) : REVIEW_ADDRESS_REFUSED;
 	const receipts: Record<string, unknown> = {
 		[`submission-${fileSafe(batchId)}.json`]: {
 			tool: 'start_case_review',
 			received_at: now(),
 			package_sha256: key,
 			response: answer ? client.sanitize(answer, { address }) : { recovered: 'the service already held this batch when Spotlight restarted' },
-			...(address && !opened ? { review_address: 'refused: outside the newsroom\'s allowed endpoints, not opened' } : {}),
+			...(address && !opened
+				? { review_address: opening === 'failed' ? 'not opened: no browser could be started from here' : 'refused: outside the newsroom\'s allowed endpoints, not opened' }
+				: {}),
 		},
 		[`review-status-${fileSafe(batchId)}.json`]: { tool: 'get_knowledge_batch_info', received_at: now(), response: client.sanitize(status, { address }) },
 	};
