@@ -1,6 +1,6 @@
 # To do
 
-## Newsroom sign-in (Path B)
+## Newsroom sign-in from newsroom-submit.ts
 
 - **Keep the sign-in on Linux.** `newsroom-submit.ts` stores the refresh token
   only in the macOS keychain. On Linux and Windows it keeps the sign-in in
