@@ -37,7 +37,7 @@ class SchemaError(Exception):
     """The schema uses something this checker does not implement."""
 
 
-def _format_ok(name: str, value: str) -> bool:
+def format_ok(name: str, value: str) -> bool:
     try:
         if name == "date":
             return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and date.fromisoformat(value) is not None
@@ -52,6 +52,9 @@ def _format_ok(name: str, value: str) -> bool:
     except ValueError:
         return False
     raise SchemaError(f"format {name!r} is not implemented")
+
+
+_format_ok = format_ok
 
 
 class Checker:

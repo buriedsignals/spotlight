@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .contract import OrchestrationError
+from .dependencies import material_only_case
 from .resolver import normalized_resolution
 from .storage import load_state, resolve_case, transaction
 from . import review, transitions
@@ -346,6 +347,12 @@ def review_view(
         lines = [line.strip() for gap in gaps for line in str(gap).splitlines() if line.strip()]
         view = {**view, "stop_report": {"recorded_at": status["blocked"].get("recorded_at"), "lines": lines}}
     warning = review.local_model_warning() if gate == "investigation_gate" else None
+    can_reopen = (
+        (gate in {"investigation_gate", "report"}
+         and status["phase"] in {"investigation_gate_approval", "investigation_gate_finalization", "report"})
+        or (gate in {"investigation_gate", "ingest"}
+            and pending == "ingest"
+            and not material_only_case(case))
+    )
     return {**view, **({"model_warning": warning} if warning else {}), "phase": status["phase"], "pending_gate": pending, "receipt": receipt,
-            "can_request_follow_up": stopped or (gate in {"investigation_gate", "report"}
-            and status["phase"] in {"investigation_gate_approval", "investigation_gate_finalization", "report"})}
+            "can_request_follow_up": stopped or can_reopen}

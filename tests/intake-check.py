@@ -26,6 +26,7 @@ assert _WSPEC.loader is not None
 _WSPEC.loader.exec_module(WIKI)
 
 import protected_cases as PROTECTED  # noqa: E402
+from spotlight_orchestration import OrchestrationError, request_follow_up, review_view  # noqa: E402
 from spotlight_orchestration.dependencies import material_only_case  # noqa: E402
 
 COMPLETE = {"kind": "interview", "captured_by": "A. Reporter", "source": {"pseudonym": "Dock worker 1"},
@@ -428,6 +429,8 @@ def main() -> int:
         # changed after the page approved it does not count in the builder, in the case's phase or on the page.
         approved = approved_case(Path(tmp), "approved")
         require(counted(approved), "a page-approved material does not count")
+        require(review_view(approved, "ingest")["can_request_follow_up"] is False, "a material-only case cannot request an investigation follow-up")
+        require("follow-up" in refused(request_follow_up, approved, "No investigation to reopen.", error=OrchestrationError), "material-only ingest follow-up was not refused")
         for number, (label, name, change) in enumerate((
             ("a changed passage right", "intake-claims.json", lambda d: d["passages"][0]["rights"].update(sensitivity="publishable")),
             ("a rewritten claim", "intake-claims.json", lambda d: d["claims"][0].update(proposition="Dock worker 1 says something else.")),

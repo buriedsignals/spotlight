@@ -361,15 +361,15 @@ test("the Research gate page opens, saves clue marks and approves with the membe
 });
 
 // Human-only reopening is available after approval without reopening approval itself.
-test("a member can reopen approved finalization or Report with a fresh bound follow-up", async (t) => {
- for (const phase of ["finalization", "report"]) await t.test(phase, async (t) => {
-  const root=tempRoot(t); const caseDir=buildCase(root,"case","report");
+test("a member can reopen approved finalization, Report or Ingest with a fresh bound follow-up", async (t) => {
+ for (const phase of ["finalization", "report", "ingest"]) await t.test(phase, async (t) => {
+  const root=tempRoot(t); const caseDir=buildCase(root,"case",phase==="finalization"?"report":phase);
   if(phase==="finalization") {
    const statePath=join(caseDir,"data/orchestration.json"); const state=JSON.parse(readFileSync(statePath,"utf8"));
    delete state.investigation_gate_finalization; writeFileSync(statePath,JSON.stringify(state));
   }
   const {json}=await authed(t,caseDir);
-  if (phase === "report") await json("/api/edit", {edit:{kind:"reviewer",value:"New reviewer"}});
+  if (phase !== "finalization") await json("/api/edit", {edit:{kind:"reviewer",value:"New reviewer"}});
   const view=(await json("/api/view")).body;
   const requester = phase === "finalization" ? {requestedBy:"New reviewer"} : {};
   const before=readFileSync(join(caseDir,"data/findings.json"),"utf8");
