@@ -3,6 +3,7 @@
 // token does. No network.
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -10,12 +11,13 @@ import type { AddressInfo } from 'node:net';
 import { EditorialClient, EditorialCredentialError, EditorialRefused, editorialClient, ensureCaseRegistered, pendingSubmission, stopsTheNewsroomCase, submitCase } from './editorial.ts';
 import type { RunPackage } from './editorial.ts';
 import { FAKE_REVIEW_URL, startFakeEditorial } from './test-support/fake-editorial.ts';
+import type { UploadRefusal } from './test-support/fake-editorial.ts';
 import { editorialTools } from './tools/editorial.ts';
 import { caseAtIngest, newsroomEnv, requestNewsroomIngest, workspace } from './test-support/launch.ts';
 import { CHECKOUT_ROOT } from './roles.ts';
 import { runFixed } from './tools/run.ts';
 import { readConfig } from './config.ts';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 
 const origin = (url: string) => new URL(url).origin;
 const CASE = '00000000-0000-4000-8000-00000000ca5e';
@@ -226,9 +228,9 @@ test('a knowledge answer reaches the model without any review capability: no rev
 	assert.match(answer, /registry\.example\.org\/company\/42/, 'a source address on another host stays');
 });
 
-async function submittable(t: { after(fn: () => unknown): void }, handlers: Parameters<typeof startFakeEditorial>[0]['handlers']) {
+async function submittable(t: { after(fn: () => unknown): void }, handlers: Parameters<typeof startFakeEditorial>[0]['handlers'], more: Parameters<typeof startFakeEditorial>[0] = {}) {
 	const space = await workspace(t);
-	const newsroom = await startFakeEditorial({ handlers });
+	const newsroom = await startFakeEditorial({ handlers, cases: [CASE], ...more });
 	t.after(() => newsroom.close());
 	const env = newsroomEnv(space, [], newsroom);
 	const caseDir = await caseAtIngest(space, ['--proposal']);
@@ -321,6 +323,9 @@ test('a submission cut off before the service stored the batch is sent again und
 	assert.equal(sent.length, 2);
 	assert.deepEqual(sent[1], sent[0], 'the retry sends the same batch id and the same record ids');
 	assert.equal(newsroom.callsOf('create_ids').length, 2, 'the retry asks for no new id: one call for the batch, one for its records');
+	// The files went up before the intent was recorded; the resumed submission does not check or send them again.
+	assert.equal(newsroom.callsOf('prepare_evidence_upload').length, 1);
+	assert.deepEqual(newsroom.uploads.map((upload) => upload.status), [204, 204]);
 });
 
 test('a resumed batch the service refuses as already submitted is taken as stored, not as refused', async (t) => {
@@ -463,4 +468,290 @@ test('a token copied with surrounding whitespace is sent trimmed, as it was vali
 	const client = editorialClient(config as never, { EDITORIAL_TOKEN: `  ${newsroom.token}\n` }, []);
 	await client!.call('search_knowledge', { query: 'Acme' });
 	assert.ok(newsroom.requests.every((request) => request.authorization === `Bearer ${newsroom.token}`));
+});
+
+// ── Evidence files ──
+
+// The fixture batch cites one evidence file and one derivative of it.
+async function cited(caseDir: string): Promise<{ original: { ref: string; sha256: string }; derivative: { ref: string; sha256: string } }> {
+	const batch = JSON.parse(await readFile(join(caseDir, 'data', 'knowledge-batch.json'), 'utf8')) as { evidence: Array<{ content_ref: string; content_sha256: string; derivatives: Array<{ content_ref: string; content_sha256: string }> }> };
+	const [evidence] = batch.evidence;
+	return { original: { ref: evidence.content_ref, sha256: evidence.content_sha256 }, derivative: { ref: evidence.derivatives[0].content_ref, sha256: evidence.derivatives[0].content_sha256 } };
+}
+
+const submissionRecord = async (caseDir: string) => JSON.parse(await readFile(join(caseDir, 'data', 'newsroom-submission.json'), 'utf8').catch(() => '{}')) as { state?: string; integrity_failures?: Array<{ check: string; reason: string }> };
+
+// The request the case builds, changed before it is sent.
+const editingRequest = (runPackage: RunPackage, edit: (request: Record<string, unknown>) => void): RunPackage => async (args, input) => {
+	const result = await runPackage(args, input);
+	if (args[0] === 'request' && result.code === 0) {
+		const out = args[args.indexOf('--out') + 1];
+		const built = JSON.parse(await readFile(out, 'utf8')) as { request: Record<string, unknown> };
+		edit(built.request);
+		await writeFile(out, JSON.stringify(built));
+	}
+	return result;
+};
+
+test('Submit uploads the cited files the case lacks before it records the submission; a rerun after a refused batch finds them held and uploads nothing', async (t) => {
+	let uploadsWhenSent = -1;
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {
+		start_case_review: (args, index) => (index === 0 ? { rejected: ['claims[0]: the newsroom refuses this claim'] } : stored(args)),
+	}, { onCall: (tool) => void (tool === 'start_case_review' && uploadsWhenSent < 0 && (uploadsWhenSent = newsroom.uploads.length)) });
+	const files = await cited(caseDir);
+
+	const refused = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+
+	assert.equal(refused.state, 'blocked');
+	assert.deepEqual(newsroom.callsOf('prepare_evidence_upload'), [{ case_id: caseRef, digests: [files.original.sha256, files.derivative.sha256] }]);
+	assert.deepEqual(
+		newsroom.uploads.map(({ caseId, sha256, fileName, status }) => ({ caseId, sha256, fileName, status })).sort((a, b) => a.sha256.localeCompare(b.sha256)),
+		[{ caseId: caseRef, sha256: files.original.sha256, fileName: 'filing.bin', status: 204 }, { caseId: caseRef, sha256: files.derivative.sha256, fileName: 'filing.txt', status: 204 }].sort((a, b) => a.sha256.localeCompare(b.sha256)),
+	);
+	assert.equal(uploadsWhenSent, 2, 'both files were up before the batch was sent');
+
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+
+	assert.equal(outcome.state, 'submitted');
+	assert.equal(newsroom.callsOf('prepare_evidence_upload').length, 2, 'the rerun checks again');
+	assert.equal(newsroom.uploads.length, 2, 'and uploads nothing');
+});
+
+test('an upload the service fails partway stops the case with nothing recorded; the rerun uploads only the files still missing', async (t) => {
+	let down = true;
+	let derivative = '';
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { upload: (upload) => (down && upload.sha256 === derivative ? 'unavailable' : undefined) });
+	const files = await cited(caseDir);
+	derivative = files.derivative.sha256;
+
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }),
+		(caught: Error) => stopsTheNewsroomCase(caught) && !(caught instanceof EditorialCredentialError) && /HTTP 503: The file store is unavailable/.test(caught.message));
+	assert.equal(await pendingSubmission(runPackage, caseDir), false, 'no intent is recorded');
+	assert.deepEqual(await submissionRecord(caseDir), {});
+	assert.deepEqual(newsroom.callsOf('start_case_review'), []);
+	assert.equal(newsroom.uploads.length, 2, 'a 503 is not retried');
+	down = false;
+
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+
+	assert.equal(outcome.state, 'submitted');
+	assert.deepEqual(newsroom.uploads.slice(2).map((upload) => [upload.sha256, upload.status]), [[derivative, 204]], 'only the missing file is sent');
+});
+
+test('an evidence file the journalist must fix blocks the batch before anything is recorded, naming the file; a corrected submission then goes through', async (t) => {
+	let mode: (index: number) => UploadRefusal | undefined = () => undefined;
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { upload: (_upload, index) => mode(index) });
+	const files = await cited(caseDir);
+	const blockedWith = async (pattern: RegExp, run: RunPackage = runPackage) => {
+		const outcome = await submitCase({ client, caseRef, caseDir, runPackage: run, openReview: async () => true });
+		assert.equal(outcome.state, 'blocked');
+		const { errors } = outcome as { errors: string[] };
+		assert.ok(errors.some((error) => pattern.test(error)), errors.join('\n'));
+		const record = await submissionRecord(caseDir);
+		assert.equal(record.state, 'blocked');
+		assert.ok(record.integrity_failures!.every((failure) => failure.check === 'evidence_file'));
+		assert.equal(await pendingSubmission(runPackage, caseDir), false);
+		assert.deepEqual(newsroom.callsOf('start_case_review'), []);
+	};
+	// Changing a cited file in the case revokes the member's request (the
+	// Investigation gate digest covers it), so these batches cite what the case
+	// does not hold instead.
+	const citing = (contentRef: string, digest: string) => editingRequest(runPackage, (request) => {
+		const [evidence] = request.evidence as Array<{ derivatives: Array<Record<string, unknown>> }>;
+		Object.assign(evidence.derivatives[0], { content_ref: contentRef, content_sha256: digest });
+	});
+
+	// Local checks: nothing is asked or sent.
+	await blockedWith(/^evidence file research\/filing\.txt: its SHA-256 does not match the one the batch records/, citing(files.derivative.ref, 'e'.repeat(64)));
+	await blockedWith(/^evidence file research\/gone\.txt: it is not in the case folder/, citing('research/gone.txt', files.derivative.sha256));
+	const outside = join(caseDir, '..', 'outside.txt');
+	await writeFile(outside, await readFile(join(caseDir, files.derivative.ref)));
+	await symlink(outside, join(caseDir, 'research', 'link.txt'));
+	const elsewhere = /: it is not in the case's research\/ or evidence\/ folder, and only evidence files are sent/;
+	await blockedWith(new RegExp(`^evidence file research/link\\.txt${elsewhere.source}`), citing('research/link.txt', files.derivative.sha256));
+	await blockedWith(new RegExp(`^evidence file \\.\\./outside\\.txt${elsewhere.source}`), citing('../outside.txt', files.derivative.sha256));
+	// The journalist's material is never sent, even when a batch cites it.
+	await mkdir(join(caseDir, 'intake', 'interviews'), { recursive: true });
+	await writeFile(join(caseDir, 'intake', 'interviews', 'source.txt'), await readFile(join(caseDir, files.derivative.ref)));
+	await blockedWith(new RegExp(`^evidence file intake/interviews/source\\.txt${elsewhere.source}`), citing('intake/interviews/source.txt', files.derivative.sha256));
+	await mkdir(join(caseDir, 'research', 'folder.txt'));
+	await blockedWith(/^evidence file research\/folder\.txt: it is not a regular file/, citing('research/folder.txt', files.derivative.sha256));
+	await blockedWith(/^evidence file research\/filing\.txt: the batch records no valid SHA-256/, citing(files.derivative.ref, 'NOT-A-DIGEST'));
+	assert.equal(newsroom.uploads.length, 0);
+	assert.deepEqual(newsroom.callsOf('prepare_evidence_upload'), []);
+
+	// The service's refusals of the file itself.
+	mode = () => 'too_large';
+	await blockedWith(/: the newsroom refused it as too large: The upload is larger than 52428800 bytes\.; shrink it/);
+	mode = () => 'digest_mismatch';
+	await blockedWith(/: the newsroom received other bytes than were sent: The uploaded bytes do not match the digest\.; submit again/);
+	const before = newsroom.uploads.length;
+	mode = () => 'bad_name';
+	await blockedWith(/: the newsroom refused the upload request: String should match pattern; report it to the newsroom/);
+	assert.deepEqual(newsroom.uploads.slice(before).map((upload) => upload.fileName === null).sort(), [false, false, true, true], 'each file was sent once with its name and once without');
+
+	// A name the service refuses once is sent without it.
+	const first = newsroom.uploads.length;
+	mode = (index) => (index === first ? 'bad_name' : undefined);
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+	assert.equal(outcome.state, 'submitted');
+	assert.deepEqual(newsroom.uploads.slice(first).map((upload) => upload.status).sort(), [204, 204, 422]);
+	assert.equal(newsroom.files.get(caseRef)?.size, 2);
+});
+
+test('a file over the newsroom\'s upload limit is refused before anything is sent', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { maxUploadBytes: 10 });
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+	assert.equal(outcome.state, 'blocked');
+	assert.match((outcome as { errors: string[] }).errors.join('\n'), /^evidence file research\/filing\.bin: it is [\d.]+ MB, over the newsroom's limit of 0\.0 MB; shrink it/m);
+	assert.equal(newsroom.uploads.length, 0);
+});
+
+test('a service failure during uploads stops the case with nothing recorded; a dropped connection or a 400 is retried once; a refused member is a sign-in problem', async (t) => {
+	let mode: (index: number) => UploadRefusal | undefined = () => undefined;
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { upload: (_upload, index) => mode(index) });
+	const stops = async (pattern: RegExp, credential = false) => {
+		const from = newsroom.uploads.length;
+		await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }),
+			(caught: Error) => stopsTheNewsroomCase(caught) && (caught instanceof EditorialCredentialError) === credential && pattern.test(caught.message));
+		assert.equal(await pendingSubmission(runPackage, caseDir), false);
+		assert.deepEqual(await submissionRecord(caseDir), {});
+		return newsroom.uploads.slice(from);
+	};
+
+	mode = () => 'not_found';
+	await stops(/HTTP 404: Case not found\.\): the case's registration here does not match/);
+	mode = () => 'access_denied';
+	await stops(/refused access to this case's evidence \(HTTP 403: You do not have access to this case\.\)/);
+	mode = () => 'unavailable';
+	await stops(/HTTP 503/);
+	mode = () => 'disconnected';
+	assert.equal((await stops(/HTTP 400/)).length, 4, 'each file is sent twice');
+	mode = () => 'dropped';
+	assert.equal((await stops(/could not be reached/)).length, 4, 'each file is sent twice');
+	mode = () => 'not_a_member';
+	await stops(/no longer valid/, true);
+	assert.deepEqual(newsroom.callsOf('start_case_review'), []);
+
+	// One failed attempt per file is retried.
+	const first = newsroom.uploads.length;
+	mode = (index) => (index === first ? 'dropped' : index === first + 1 ? 'disconnected' : undefined);
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+	assert.equal(outcome.state, 'submitted');
+	assert.equal(newsroom.files.get(caseRef)?.size, 2);
+});
+
+test('a token refused on an upload, with no way to renew it, stops as a sign-in problem', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { onCall: (tool) => void (tool === 'prepare_evidence_upload' && newsroom.revoke()) });
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }), (caught: Error) => caught instanceof EditorialCredentialError);
+	assert.ok(newsroom.uploads.length > 0 && newsroom.uploads.every((upload) => upload.status === 401));
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+});
+
+test('a batch that cites files is not sent to a newsroom without the evidence tool; one that cites none is sent without it', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { unlisted: ['prepare_evidence_upload'] });
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }),
+		(caught: Error) => stopsTheNewsroomCase(caught) && caught.message.startsWith('the newsroom does not support evidence upload yet'));
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+	assert.deepEqual(await submissionRecord(caseDir), {});
+
+	const withoutFiles = editingRequest(runPackage, (request) => void delete request.evidence);
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage: withoutFiles, openReview: async () => true });
+	assert.equal(outcome.state, 'submitted');
+	assert.deepEqual(newsroom.callsOf('prepare_evidence_upload'), []);
+	assert.equal(newsroom.uploads.length, 0);
+});
+
+test('a batch citing more files than the newsroom checks at once is blocked, not sent', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {});
+	const many = editingRequest(runPackage, (request) => {
+		request.evidence = Array.from({ length: 10_001 }, (_, n) => ({ content_ref: `research/${n}.txt`, content_sha256: n.toString(16).padStart(64, '0') }));
+	});
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage: many, openReview: async () => true });
+	assert.equal(outcome.state, 'blocked');
+	assert.match((outcome as { errors: string[] }).errors[0], /cites 10001 evidence files, more than the 10000/);
+	assert.deepEqual(newsroom.callsOf('prepare_evidence_upload'), []);
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+});
+
+test('an answer to prepare_evidence_upload outside the contract, or a refusal, stops the case with nothing sent', async (t) => {
+	let answer: (digests: string[]) => Record<string, unknown> = () => ({});
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, { prepare_evidence_upload: (args) => answer(args.digests as string[]) as ReturnType<typeof answer> });
+	const check = (digests: string[], present: unknown = false) => digests.map((sha256) => ({ sha256, is_present: present }));
+	const outside: Array<(digests: string[]) => Record<string, unknown>> = [
+		(digests) => ({ files: check(digests), max_upload_bytes: 1000 }),
+		(digests) => ({ file_checks: check(digests.slice(1)), max_upload_bytes: 1000 }),
+		(digests) => ({ file_checks: [...check(digests), ...check(digests.slice(0, 1))], max_upload_bytes: 1000 }),
+		(digests) => ({ file_checks: [...check(digests), ...check(['f'.repeat(64)])], max_upload_bytes: 1000 }),
+		(digests) => ({ file_checks: check(digests, 'no'), max_upload_bytes: 1000 }),
+		(digests) => ({ file_checks: check(digests) }),
+		(digests) => ({ file_checks: check(digests), max_upload_bytes: 0 }),
+	];
+	for (const each of outside) {
+		answer = each;
+		await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }),
+			(caught: Error) => stopsTheNewsroomCase(caught) && /prepare_evidence_upload: the Editorial MCP answered outside the contract/.test(caught.message));
+	}
+	answer = () => ({ isError: true, text: 'Case not found' });
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }),
+		(caught: Error) => stopsTheNewsroomCase(caught) && /would not check this case's evidence files: prepare_evidence_upload: Case not found/.test(caught.message));
+	assert.equal(newsroom.uploads.length, 0);
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+});
+
+// Eight more evidence files in research/, cited by the request (new files do
+// not change the digest the member's request is bound to).
+async function moreFiles(caseDir: string, runPackage: RunPackage, count: number): Promise<{ run: RunPackage; digests: string[] }> {
+	const digests: string[] = [];
+	const extra: Array<{ content_ref: string; content_sha256: string }> = [];
+	for (let n = 0; n < count; n += 1) {
+		const text = `extra evidence ${n}\n`;
+		await writeFile(join(caseDir, 'research', `extra-${n}.txt`), text);
+		const digest = createHash('sha256').update(text).digest('hex');
+		digests.push(digest);
+		extra.push({ content_ref: `research/extra-${n}.txt`, content_sha256: digest });
+	}
+	return { digests, run: editingRequest(runPackage, (request) => void (request.evidence as unknown[]).push(...extra)) };
+}
+
+test('uploads run at most four at a time; after the first failure no new upload starts, the running ones finish, and a service failure outweighs a file to fix', async (t) => {
+	let mode: (sha256: string) => UploadRefusal | undefined = () => undefined;
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, { uploadDelayMs: 40, upload: (upload) => mode(upload.sha256) });
+	const { run, digests } = await moreFiles(caseDir, runPackage, 8);
+	const total = digests.length + 2;
+
+	// The first file sent is refused as too large: the three running beside it finish, the rest wait for a rerun.
+	mode = () => (newsroom.uploads.length === 0 ? 'too_large' : undefined);
+	const blocked = await submitCase({ client, caseRef, caseDir, runPackage: run, openReview: async () => true });
+	assert.equal(blocked.state, 'blocked');
+	assert.equal(newsroom.mostUploadsAtOnce, 4);
+	assert.ok(newsroom.uploads.length >= 4 && newsroom.uploads.length < total, `${newsroom.uploads.length} of ${total} were sent`);
+	assert.ok(newsroom.uploads.filter((upload) => upload.status === 413).length >= 1);
+
+	// A file to fix and a service failure in the same run: the run stops, nothing is recorded as blocked.
+	const sent = new Set(newsroom.uploads.filter((upload) => upload.status === 204).map((upload) => upload.sha256));
+	const waiting = digests.filter((digest) => !sent.has(digest));
+	mode = (sha256) => (sha256 === waiting[0] ? 'too_large' : sha256 === waiting[1] ? 'unavailable' : undefined);
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage: run, openReview: async () => true }), (caught: Error) => stopsTheNewsroomCase(caught) && /HTTP 503/.test(caught.message));
+	assert.equal((await submissionRecord(caseDir)).state, 'blocked', 'the earlier refusal stands; nothing new is recorded');
+
+	mode = () => undefined;
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage: run, openReview: async () => true });
+	assert.equal(outcome.state, 'submitted');
+	assert.equal(newsroom.files.get(caseRef)?.size, total);
+	assert.ok(newsroom.mostUploadsAtOnce <= 4);
+});
+
+test('a refusal message carrying the token or a newsroom address reaches the outcome and the case without either', async (t) => {
+	let origin = '';
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {}, {
+		upload: () => ({ status: 413, body: { code: 'upload_too_large', message: `too large for Bearer newsroom-editorial-token-123, see ${origin}/cases/x/review?cap=secret-capability` } }),
+	});
+	origin = new URL(newsroom.url).origin;
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+	assert.equal(outcome.state, 'blocked');
+	const written = JSON.stringify(outcome) + (await readFile(join(caseDir, 'data', 'newsroom-submission.json'), 'utf8'));
+	assert.ok(!written.includes('newsroom-editorial-token-123'), written);
+	assert.ok(!written.includes('secret-capability'), written);
+	assert.match(written, /\[address removed\]/);
 });

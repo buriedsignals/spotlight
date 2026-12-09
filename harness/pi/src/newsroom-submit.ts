@@ -16,8 +16,9 @@
 // waits. It reads no token from the environment and prints none. The outcome
 // is one JSON object on stdout, without the review address.
 //
-// Exit codes: 0 submitted; 3 the newsroom refused the batch (the reasons are
-// in the outcome); 4 the sign-in did not happen or was refused; 5 the service
+// Exit codes: 0 submitted; 3 the batch was not accepted: the newsroom refused
+// it, or an evidence file it cites must be fixed first (the reasons are in the
+// outcome); 4 the sign-in did not happen or was refused; 5 the service
 // could not be used; 2 anything else, with the reason on stderr.
 //
 // It runs on Node's built-ins alone: no `npm install`.

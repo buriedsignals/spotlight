@@ -247,7 +247,7 @@ function reviewOpener(harness: Harness): (url: string) => Promise<ReviewOpening>
 
 async function submit(harness: Harness, client: EditorialClient, signal?: AbortSignal) {
 	const outcome = await submitCase({ client, caseRef: harness.caseRef!, caseDir: harness.active.caseDir, signal, runPackage: packageRunner(harness), openReview: reviewOpener(harness) });
-	harness.log(outcome.state === 'submitted' ? `submitted the batch to the newsroom (${outcome.receipts.length} receipt(s) in receipts/)` : 'the newsroom refused the batch');
+	harness.log(outcome.state === 'submitted' ? `submitted the batch to the newsroom (${outcome.receipts.length} receipt(s) in receipts/)` : 'the batch was not accepted (refused by the newsroom, or an evidence file to fix first); the reasons are on the ingest page');
 	if (outcome.state === 'submitted' && outcome.notice) harness.log(outcome.notice);
 	return outcome;
 }

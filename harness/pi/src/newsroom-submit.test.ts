@@ -18,7 +18,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { KEYCHAIN_PROBE_SERVICE, KeychainBackend, MAX_STORED_TOKEN_BYTES, PersistentStore, SIGN_IN_URL_PREFIX, storeAccount } from './editorial-auth.ts';
 import { FAKE_CLIENT_ID, followSignIn, startFakeEditorial } from './test-support/fake-editorial.ts';
-import type { FakeEditorial } from './test-support/fake-editorial.ts';
+import type { FakeEditorial, UploadRefusal } from './test-support/fake-editorial.ts';
 import { FileBackend } from './test-support/file-store.ts';
 import { caseAtIngest, newsroomEnv, requestNewsroomIngest, workspace } from './test-support/launch.ts';
 import type { Workspace } from './test-support/launch.ts';
@@ -152,7 +152,7 @@ async function assertNoSecret(newsroom: FakeEditorial, at: Prepared, run: Run): 
 
 const caseFiles = async (caseDir: string) => (await readdir(caseDir, { recursive: true })).sort();
 const outcomeOf = (run: Run) => JSON.parse(run.stdout) as { state: string; batch_id: string; review_opened: boolean; notice?: string };
-const SUBMIT_CALLS = ['create_ids', 'register_case', 'create_ids', 'create_ids', 'start_case_review', 'get_knowledge_batch_info'];
+const SUBMIT_CALLS = ['create_ids', 'register_case', 'create_ids', 'create_ids', 'prepare_evidence_upload', 'start_case_review', 'get_knowledge_batch_info'];
 
 async function newsroomWithSignIn(t: TestContext, more: Parameters<typeof startFakeEditorial>[0] = {}): Promise<FakeEditorial> {
 	const newsroom = await startFakeEditorial({ oauth: {}, reviewOnOrigin: true, ...more });
@@ -178,6 +178,8 @@ test('1–2. the first run prints the sign-in address before it waits, one brows
 	assert.deepEqual([outcome.state, outcome.review_opened, outcome.notice], ['submitted', true, undefined]);
 	assert.deepEqual(newsroom.calls.map((call) => call.tool), SUBMIT_CALLS);
 	assert.deepEqual(newsroom.staged, [outcome.batch_id]);
+	// The batch's evidence file and its derivative went up first, signed in like the MCP calls.
+	assert.deepEqual(newsroom.uploads.map((upload) => [upload.fileName, upload.status]).sort(), [['filing.bin', 204], ['filing.txt', 204]]);
 	assert.deepEqual((await readdir(join(first.caseDir, 'receipts'))).sort(), [`review-status-${outcome.batch_id}.json`, `submission-${outcome.batch_id}.json`]);
 	assert.equal(JSON.parse(await readFile(join(first.caseDir, 'data', 'ingestion.json'), 'utf8')).status, 'completed');
 	assert.match(sent.stderr, /SPOTLIGHT_SIGN_IN_URL: \S+\nnewsroom-submit: a browser was opened for the newsroom sign-in\. Use the address above only if no sign-in page appeared/);
@@ -436,6 +438,60 @@ test('13. a service that cannot be reached from a proxied shell stops the run (e
 	for (const run of [unused, blocked]) assert.equal(run.stdout, '');
 	assert.deepEqual(await caseFiles(at.caseDir), before);
 	assert.ok(!existsSync(at.storeFile));
+});
+
+test('14. evidence upload outcomes: a file the journalist must fix exits 3 with the reasons and the case open; a service failure exits 5; a refused member exits 4; nothing is pending after any of them', async (t) => {
+	let refusal: UploadRefusal | undefined;
+	const newsroom = await newsroomWithSignIn(t, { upload: () => refusal });
+	const at = await prepared(t, newsroom);
+	await at.store(newsroom.oauth!.issueRefreshToken());
+	const submission = () => JSON.parse(readFileSync(join(at.caseDir, 'data', 'newsroom-submission.json'), 'utf8')) as { state: string; integrity_failures: Array<{ check: string; reason: string }> };
+
+	refusal = 'too_large';
+	const fix = await start(at.caseDir, at.env).done;
+	assert.equal(fix.code, 3, fix.stderr);
+	const blocked = JSON.parse(fix.stdout) as { state: string; errors: string[] };
+	assert.equal(blocked.state, 'blocked');
+	assert.ok(blocked.errors.length > 0 && blocked.errors.every((error) => /^evidence file research\/filing\.(bin|txt): the newsroom refused it as too large/.test(error)), blocked.errors.join('\n'));
+	assert.deepEqual([submission().state, submission().integrity_failures[0].check], ['blocked', 'evidence_file']);
+
+	refusal = 'unavailable';
+	const down = await start(at.caseDir, at.env).done;
+	assert.equal(down.code, 5, down.stderr);
+	assert.match(down.stderr, /newsroom-submit: the newsroom could not take an evidence file \(HTTP 503: The file store is unavailable\.\)/);
+
+	refusal = 'not_a_member';
+	const member = await start(at.caseDir, at.env).done;
+	assert.equal(member.code, 4, member.stderr);
+	assert.notEqual(submission().state, 'pending');
+	assert.deepEqual(newsroom.callsOf('start_case_review'), []);
+
+	refusal = undefined;
+	const sent = await start(at.caseDir, at.env).done;
+	assert.equal(sent.code, 0, sent.stderr);
+	assert.equal(outcomeOf(sent).state, 'submitted');
+	await assertNoSecret(newsroom, at, sent);
+});
+
+test('15. a newsroom without the evidence tool stops a batch that cites files (exit 5) and says so; an upload refused with an expired token renews it once and goes on', async (t) => {
+	const without = await newsroomWithSignIn(t, { unlisted: ['prepare_evidence_upload'] });
+	const at = await prepared(t, without);
+	await at.store(without.oauth!.issueRefreshToken());
+	const run = await start(at.caseDir, at.env).done;
+	assert.equal(run.code, 5, run.stderr);
+	assert.match(run.stderr, /newsroom-submit: the newsroom does not support evidence upload yet/);
+	assert.ok(!existsSync(join(at.caseDir, 'data', 'newsroom-submission.json')), 'nothing is recorded');
+	assert.equal(without.uploads.length, 0);
+
+	// The service forgets every access token as it answers the presence check.
+	const newsroom = await newsroomWithSignIn(t, { onCall: (tool) => void (tool === 'prepare_evidence_upload' && newsroom.oauth!.expireAccessTokens()) });
+	const later = await prepared(t, newsroom);
+	await later.store(newsroom.oauth!.issueRefreshToken());
+	const renewed = await start(later.caseDir, later.env).done;
+	assert.equal(renewed.code, 0, renewed.stderr);
+	assert.deepEqual(newsroom.oauth!.grants, ['refresh_token', 'refresh_token'], 'one renewal for the uploads refused together');
+	assert.deepEqual(newsroom.uploads.map((upload) => upload.status).sort(), [204, 204, 401, 401]);
+	await assertNoSecret(newsroom, later, renewed);
 });
 
 // ── The command itself ───────────────────────────────────────────────────────

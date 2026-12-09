@@ -52,6 +52,9 @@ and the case is written to that folder's own wiki (`<cases folder>/wiki`), never
 to the member's wiki. Journalist material marked `case_only` is written to a
 wiki only from a protected case. The harness enforces this. A runtime that can
 run shell commands can still read the folder, and the folder is not encrypted.
+In the newsroom edition a protected case still submits to the newsroom's own
+service, and the evidence files its batch cites are uploaded there like any
+other case's.
 `AGENTS.md` ("Protected cases") has the rules, and
 [material-intake.md](material-intake.md) the user's view. This is a rule about
 where a case is written. It does not meet the conditions listed below for a

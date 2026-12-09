@@ -75,6 +75,7 @@ token and are unaffected.
 | `create_ids` | Case start and Submit | The harness: one id per case, one per batch and one per new record |
 | `register_case`, `get_case_info` | Case start | The harness |
 | `search_knowledge`, `get_record`, `traverse`, `coverage` | Brief, Methodology, Investigation cycles, the prior-knowledge research lane | Agents (investigator, fact-checker), the lane runner |
+| `prepare_evidence_upload` | Ingest, before a batch that cites evidence files is sent | The harness |
 | `start_case_review` | Ingest, after the member requested it | The harness |
 | `get_knowledge_batch_info` | Right after a stored batch, and when a submission resumes | The harness |
 
@@ -129,7 +130,8 @@ In: `{request}`, the batch as the service's own input.
   kept is refused. `scripts/newsroom_batch.py` does the conversion from
   [Batch 1.1](../schemas/knowledge-batch-1.1.schema.json), whose own ids stay
   as they are in the case and in the solo edition.
-- Evidence travels as records (its reference and sha256), not as files.
+- Evidence travels as records (its reference and sha256). The files they
+  cite are uploaded first; see [Evidence files](#evidence-files).
 - Two things in a Batch 1.1 stay in the case: a claim's `origin` beyond its
   `finding_id`, and an assessment's `flags`.
 
@@ -156,6 +158,52 @@ member requested ingestion on the ingest page. A start that finds a pending
 intent asks `get_knowledge_batch_info` whether the service holds that batch,
 sends it only if not, and records the answer before anything else runs. A
 different batch is refused while one is pending.
+
+### Evidence files
+
+The service refuses a batch that cites an evidence file the case does not
+hold. So before a fresh submission records its intent, the harness uploads
+each file the batch cites (every evidence record's `content_ref` and
+`content_sha256`, and each of its `derivatives[]`) that the service does not
+hold yet. A resumed submission skips this: its uploads finished before its
+intent was recorded. A batch that cites no file needs neither the tool nor
+the upload.
+
+1. **Local checks.** Each file's real path is inside the case's `research/`
+   or `evidence/` folder, so nothing else in the case (the journalist's
+   material under `intake/`, the case's `data/`) is ever uploaded. It is
+   opened without following a symlink, is a regular file of at most 256 MiB,
+   and its SHA-256 is the batch's digest. The bytes checked are the bytes
+   sent. A batch citing more than 10,000 distinct digests is blocked.
+2. **`prepare_evidence_upload {case_id, digests}`** → `{file_checks:
+   [{sha256, is_present}], max_upload_bytes}`, one entry per distinct digest.
+   A service that does not list the tool stops the run: "the newsroom does
+   not support evidence upload yet". The answer must name every digest once,
+   with a boolean, and a positive limit, or the run stops.
+3. **Upload** of each absent file, at most 4 at a time:
+   `PUT <SPOTLIGHT_EDITORIAL_MCP_URL without its trailing />/cases/{case_id}/evidence-files/{sha256}?file_name=<basename of content_ref>`,
+   the raw bytes as the body, with the bearer token. 204 on success. The
+   request carries the token, so it follows the same allowlist, redirect
+   refusal and 401 renewal as the MCP calls. Its timeout is 60 seconds plus
+   one second per 64 KiB (256 KiB/s shared by four uploads), at most 8 minutes. After the first failure no new upload starts.
+
+Every failure comes before the intent is recorded, so the case stays open
+to a corrected submission, and a rerun sends only the files still missing.
+
+| Failure | Outcome |
+|---|---|
+| A local check fails; more than 10,000 digests; a file over `max_upload_bytes` (refused before sending); 413; 422 `digest_mismatch`; a FastAPI 422 that persists after one resend without `file_name` | Blocked (exit 3): recorded in `data/newsroom-submission.json` with one reason per file naming its `content_ref` (`check: "evidence_file"`), shown on the ingest page |
+| The tool not listed, or refusing (case not found, access denied); an answer outside the contract; 403 `access_denied`; 404; 503; a 400, network error or timeout after one retry of that file | The service cannot be used (exit 5), nothing recorded |
+| 401 the sign-in cannot renew; 403 `not_a_member`, or a 403 without a code | A sign-in problem (exit 4), as for the MCP calls |
+| 401 for a token just renewed | The service cannot be used (exit 5), as for the MCP calls |
+
+A cited file changed, moved or deleted in the case after the member
+requested ingestion takes the request back: the request is bound to the
+Investigation gate digest, which covers every evidence file. The submit then
+stops before any upload with exit 5, saying the request was taken back, and
+the member requests ingestion again on the ingest page. The local checks
+catch what that leaves: a batch whose recorded digest never matched its file,
+a path outside the evidence folders, a file that changes during the run.
 
 ### `get_knowledge_batch_info`
 
@@ -202,7 +250,7 @@ exits with one of these codes:
 | Code | Meaning |
 |---|---|
 | 0 | Submitted. A `notice` in the outcome is for the member. |
-| 3 | The newsroom refused the batch; the reasons are in the outcome. |
+| 3 | The batch was not accepted: the newsroom refused it, or an evidence file it cites must be fixed first. The reasons are in the outcome and on the ingest page. |
 | 4 | The sign-in did not happen: denied, not completed in time, or no port free; or the newsroom refused the signed-in account (HTTP 403); or the sign-in was lost a second time in one run. |
 | 5 | The newsroom's service could not be used, or its sign-in is not set up as Spotlight expects. |
 | 2 | Anything else, such as a missing setting. Nothing was sent. |
