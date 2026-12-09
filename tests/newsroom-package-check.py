@@ -93,6 +93,32 @@ class NewsroomPackage(GATES.CaseFixture):
         # Recording the same outcome again changes nothing.
         self.assertTrue(json.loads(self.run_with(*complete, payload=receipts).stdout)["already_recorded"])
 
+    def test_an_evidence_file_refused_before_any_intent_is_recorded_as_blocked_and_leaves_the_case_open(self) -> None:
+        case = self.build("evidence", "ingest", "--clean", "--activated", "--proposal")
+        key, batch = "a" * 64, "00000000-0000-4000-8000-0000000ba7c4"
+        refused = ("blocked", str(case), "--package-sha256", key, "--before-begin")
+        errors = {"errors": ["evidence file research/filing.txt: its content changed since the batch was approved"]}
+        # Not before the member requested ingestion.
+        self.assertIn("ingestion has not been requested", self.run_with(*refused, payload=errors, expect=2).stderr)
+        self.request_ingest(case)
+        # Without the flag a refusal still needs the intent.
+        self.assertIn("no submission of this package is pending",
+                      self.run_with("blocked", str(case), "--package-sha256", key, payload=errors, expect=2).stderr)
+        self.run_with(*refused, payload=errors)
+        submission = json.loads((case / "data" / "newsroom-submission.json").read_text(encoding="utf-8"))
+        self.assertEqual((submission["state"], submission["integrity_failures"]),
+                         ("blocked", [{"check": "evidence_file", "reason": errors["errors"][0]}]))
+        self.assertFalse(json.loads(self.run_seam("pending", str(case)).stdout)["pending"])
+        seam = ROOT / "scripts" / "spotlight-orchestration.py"
+        self.assertEqual(json.loads(self.run_seam("status", "--json", str(case), script=seam).stdout)["ingest"],
+                         {"state": "requested", "resume_at": "ingest"})
+        ingest = json.loads(self.run_seam("review-view", "ingest", str(case), script=seam).stdout)
+        self.assertEqual(ingest["content"]["submission"]["reasons"], errors["errors"])
+        # A corrected submission starts as usual; while it is pending, no other refusal replaces it.
+        self.run_seam("begin", str(case), "--package-sha256", key, "--batch-id", batch)
+        self.assertIn("a submission is pending", self.run_with(*refused, payload=errors, expect=2).stderr)
+        self.assertEqual(json.loads((case / "data" / "newsroom-submission.json").read_text(encoding="utf-8"))["state"], "pending")
+
     def test_only_a_newsroom_install_gets_the_newsroom_ingest_steps_with_its_status(self) -> None:
         case = self.build("note", "ingest", "--clean", "--activated")
         seam = ROOT / "scripts" / "spotlight-orchestration.py"

@@ -4,6 +4,26 @@ All notable changes to Spotlight. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added — A newsroom submit uploads the batch's evidence files
+
+- Before a batch is sent with `start_case_review`, the newsroom submit
+  (`newsroom-submit.ts`, and the Pi launcher's `newsroom_submit`) asks the
+  newsroom's new `prepare_evidence_upload` tool which of the batch's evidence
+  files the case lacks and uploads only those. Until now nothing was
+  uploaded, so the newsroom refused every batch that cited a file.
+- An evidence file the member must fix (its digest does not match the batch,
+  it is outside `research/` or `evidence/`, too large, or refused by the
+  newsroom) records the batch as blocked with the file named, exit code 3,
+  and the case stays at Ingest. Files under `intake/` are never uploaded. A
+  cited file changed after ingestion was requested takes the request back as
+  before (exit 5, and the member requests ingestion again). A newsroom without the tool, or
+  one that fails during the uploads, stops the run with exit code 5 and
+  nothing recorded; a rerun sends only the files still missing.
+- `scripts/newsroom-package.py blocked --before-begin` records such a
+  refusal without a pending intent.
+- Protected cases upload their evidence files to the newsroom like any
+  other case.
+
 ### Changed — A newsroom submit without the Pi launcher signs in itself
 
 - `node harness/pi/src/newsroom-submit.ts {CASE_DIR}` no longer reads

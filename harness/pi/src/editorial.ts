@@ -19,9 +19,10 @@
 // The launcher writes nothing into the case itself: scripts/newsroom-package.py
 // records every answer under the case lock (RunPackage below).
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { constants, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import type { HarnessConfig } from './config.ts';
 import { Redactor } from './log.ts';
 
@@ -49,6 +50,9 @@ export const NEWSROOM_UNAVAILABLE =
 // The service cannot be used: unreachable, an HTTP or protocol error, an
 // unreadable answer. It stops the harness, like a revoked sign-in.
 export class EditorialError extends Error {}
+// The request did not get an answer: a network error or a timeout. An
+// evidence upload retries it once; everywhere else it is an EditorialError.
+export class EditorialUnreachable extends EditorialError {}
 // A request the harness would not send: off the allowlist, or a redirect.
 export class EditorialRefused extends EditorialError {}
 // HTTP 401 for a token the source had just renewed: signing in again would
@@ -68,6 +72,18 @@ export class EditorialToolError extends Error {}
 // submission): the case stops rather than go on without the record; a
 // pending submission resumes at the next start.
 export class CaseRecordError extends Error {}
+
+// An evidence file the batch cites cannot be sent as it is (missing, changed,
+// too large, refused by the service): the journalist fixes, shrinks or
+// excludes it. Not a stop: Submit records the batch as blocked, one reason per
+// file naming its content_ref, and the case stays at Ingest.
+export class EvidenceFileError extends Error {
+	readonly reasons: string[];
+	constructor(reasons: string[]) {
+		super(reasons.join('; '));
+		this.reasons = reasons;
+	}
+}
 
 export function stopsTheNewsroomCase(error: unknown): boolean {
 	return error instanceof EditorialCredentialError || error instanceof EditorialError || error instanceof CaseRecordError;
@@ -262,7 +278,7 @@ export class EditorialClient {
 	// cancellation stays a cancellation and stops only that call.
 	#unreachable(error: unknown, signal?: AbortSignal): unknown {
 		if (signal?.aborted) return error;
-		return new EditorialError(`the Editorial MCP could not be reached: ${this.#said((error as Error).message)}`);
+		return new EditorialUnreachable(`the Editorial MCP could not be reached: ${this.#said((error as Error).message)}`);
 	}
 
 	#renew(refused: string, challenge: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
@@ -274,28 +290,22 @@ export class EditorialClient {
 		return untilAborted(renewal, signal);
 	}
 
-	// `renewed`: the token the source gave after an HTTP 401, for the one resend.
-	async #post(message: Record<string, unknown>, signal?: AbortSignal, renewed?: string): Promise<{ status: number; body: string; type: string; session?: string; sent?: string }> {
-		const { url, origins, timeoutMs, fetchImpl } = this.#options;
-		assertNewsroomDestination(origins, url);
+	// One request carrying the token, to a newsroom endpoint: the allowlist,
+	// the token, no redirect, and after an HTTP 401 one renewal (shared through
+	// #renewing) and one resend. Any other answer is the caller's to read.
+	// `renewed`: the token the source gave after the 401, for the one resend.
+	async #authorised(url: string, init: { method: string; headers: Record<string, string>; body: string | Buffer }, timeoutMs: number, signal?: AbortSignal, renewed?: string): Promise<Response> {
+		assertNewsroomDestination(this.#options.origins, url);
 		// The request's own time starts once the token is in hand: a sign-in
 		// the source needs first does not use it up.
 		const token = renewed ?? (await this.#source.token(signal));
-		const headers: Record<string, string> = {
-			authorization: `Bearer ${token}`,
-			accept: 'application/json, text/event-stream',
-			'content-type': 'application/json',
-			'mcp-protocol-version': PROTOCOL_VERSION,
-		};
-		const sent = this.#session;
-		if (sent) headers['mcp-session-id'] = sent;
 		const timeout = AbortSignal.timeout(timeoutMs);
 		let response: Response;
 		try {
-			response = await fetchImpl(url, {
-				method: 'POST',
-				headers,
-				body: JSON.stringify(message),
+			response = await this.#options.fetchImpl(url, {
+				method: init.method,
+				headers: { ...init.headers, authorization: `Bearer ${token}` },
+				body: init.body,
 				redirect: 'manual',
 				signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 			});
@@ -303,6 +313,7 @@ export class EditorialClient {
 			throw this.#unreachable(error, signal);
 		}
 		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel().catch(() => undefined);
 			throw new EditorialRefused('refused: the Editorial MCP answered with a redirect; Spotlight does not follow it with the newsroom token');
 		}
 		if (response.status === 401) {
@@ -310,16 +321,35 @@ export class EditorialClient {
 			if (renewed) throw new EditorialSignInNotAccepted();
 			const next = await this.#renew(token, response.headers.get('www-authenticate') ?? undefined, signal);
 			if (!next) throw new EditorialCredentialError();
-			return this.#post(message, signal, next);
+			return this.#authorised(url, init, timeoutMs, signal, next);
 		}
-		if (response.status === 403) throw new EditorialCredentialError();
-		let body: string;
+		return response;
+	}
+
+	// A response body, capped; a body that breaks is the service unreachable.
+	async #read(response: Response, signal?: AbortSignal): Promise<string> {
 		try {
-			body = await readCapped(response);
+			return await readCapped(response);
 		} catch (error) {
 			if (error instanceof EditorialError) throw error;
 			throw this.#unreachable(error, signal);
 		}
+	}
+
+	async #post(message: Record<string, unknown>, signal?: AbortSignal): Promise<{ status: number; body: string; type: string; session?: string; sent?: string }> {
+		const headers: Record<string, string> = {
+			accept: 'application/json, text/event-stream',
+			'content-type': 'application/json',
+			'mcp-protocol-version': PROTOCOL_VERSION,
+		};
+		const sent = this.#session;
+		if (sent) headers['mcp-session-id'] = sent;
+		const response = await this.#authorised(this.#options.url, { method: 'POST', headers, body: JSON.stringify(message) }, this.#options.timeoutMs, signal);
+		if (response.status === 403) {
+			await response.body?.cancel().catch(() => undefined);
+			throw new EditorialCredentialError();
+		}
+		const body = await this.#read(response, signal);
 		return {
 			status: response.status,
 			body,
@@ -407,6 +437,40 @@ export class EditorialClient {
 			throw error;
 		});
 		return (await untilAborted(this.#tools, signal)).has(tool);
+	}
+
+	// One evidence file to the case: PUT <MCP URL>/cases/{case}/evidence-files/{sha256}?file_name=<name>,
+	// the raw bytes as the body, with a timeout that grows with the size. The
+	// status, and the refusal's code and message (redacted, sanitised), are the
+	// caller's to judge. Only here is a 403's body read: `not_a_member` (or no
+	// code) is a sign-in problem, as for an MCP call; `access_denied` is
+	// returned. A network error or a timeout throws EditorialUnreachable.
+	async putEvidenceFile(caseRef: string, file: EvidenceFile, withName: boolean, signal?: AbortSignal): Promise<UploadAnswer> {
+		const base = this.#options.url.replace(/\/+$/, '');
+		const url = `${base}/cases/${encodeURIComponent(caseRef)}/evidence-files/${encodeURIComponent(file.sha256)}${withName ? `?file_name=${encodeURIComponent(file.name)}` : ''}`;
+		const timeoutMs = Math.min(UPLOAD_MOST_TIMEOUT_MS, UPLOAD_BASE_TIMEOUT_MS + Math.ceil(file.bytes.byteLength / UPLOAD_BYTES_PER_SECOND) * 1000);
+		const response = await this.#authorised(url, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: file.bytes }, timeoutMs, signal);
+		const text = await this.#read(response, signal);
+		let body: unknown;
+		try {
+			body = text ? JSON.parse(text) : undefined;
+		} catch {
+			body = undefined;
+		}
+		const fields = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+		const code = typeof fields.code === 'string' ? (this.#said(fields.code).slice(0, 100)) : undefined;
+		// FastAPI's {detail: [{msg, ...}]}: the request itself was refused.
+		const fastApi = response.status === 422 && Array.isArray(fields.detail);
+		const said = typeof fields.message === 'string'
+			? fields.message
+			: fastApi ? (fields.detail as unknown[]).map((item) => String((item as { msg?: unknown })?.msg ?? '')).filter(Boolean).join('; ') : '';
+		if (response.status === 403 && code !== 'access_denied') throw new EditorialCredentialError();
+		return {
+			status: response.status,
+			...(code ? { code } : {}),
+			...(said ? { message: this.#said(said).slice(0, 500) } : {}),
+			...(fastApi ? { fastApi } : {}),
+		};
 	}
 
 	// One tools/call. The answer is the tool's structuredContent (or its text
@@ -519,7 +583,7 @@ async function packageScript<T>(runPackage: RunPackage, args: string[], input: u
 }
 
 function recordInCase(runPackage: RunPackage, args: string[], input?: unknown): Promise<Record<string, unknown>> {
-	return packageScript(runPackage, args, input, (stdout) => JSON.parse(stdout) as Record<string, unknown>, 'the case could not record the newsroom\'s answer');
+	return packageScript(runPackage, args, input, (stdout) => JSON.parse(stdout) as Record<string, unknown>, 'the case could not record or check this step of the newsroom submission');
 }
 
 // ── Step 1: case start ───────────────────────────────────────────────────────
@@ -601,6 +665,224 @@ export async function ensureCaseRegistered(
 
 // ── Step 2: Submit ───────────────────────────────────────────────────────────
 
+// ── Evidence files ──
+// Before a fresh submission is recorded, the batch's cited files that the
+// case on the service does not hold yet are uploaded. A failure here records
+// no pending intent.
+
+export const EVIDENCE_TOOL = 'prepare_evidence_upload';
+export const EVIDENCE_UPLOAD_UNSUPPORTED =
+	'the newsroom does not support evidence upload yet, so this batch, which cites evidence files, was not sent. Nothing was recorded; submit again once the newsroom supports it';
+// The service's bound on digests in one prepare_evidence_upload call.
+const MOST_DIGESTS = 10_000;
+const UPLOADS_AT_ONCE = 4;
+
+// A cited file, read and checked: the bytes sent are the bytes checked.
+export type EvidenceFile = { sha256: string; contentRef: string; name: string; bytes: Buffer };
+// `fastApi`: a 422 in FastAPI's {detail: [...]} shape (the file name or the
+// digest was refused), not the service's own {code, message}.
+export type UploadAnswer = { status: number; code?: string; message?: string; fastApi?: boolean };
+
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+const UPLOAD_BASE_TIMEOUT_MS = 60_000;
+// At most 8 minutes, so a stalled upload and its one retry end within the
+// 20 minutes the agent allows the command (scripts/spotlight_orchestration/cli.py).
+const UPLOAD_MOST_TIMEOUT_MS = 8 * 60_000;
+// The slowest rate one upload is allowed before it times out: 256 KiB/s
+// shared by the uploads that run at once.
+const UPLOAD_BYTES_PER_SECOND = (256 * 1024) / UPLOADS_AT_ONCE;
+// The folders whose files are evidence (as scripts/evidence_anchors.py
+// case_evidence_path): nothing else in the case, such as the journalist's
+// material under intake/, is ever uploaded.
+const EVIDENCE_ROOTS = ['research', 'evidence'];
+// The largest file read at all; the service's own limit is checked after its
+// answer, against the bytes read.
+const MOST_FILE_BYTES = 256 * 1024 * 1024;
+const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(1);
+
+// Step 2: each evidence original and derivative the request cites, by
+// content_sha256, first content_ref kept. More than the service takes in one
+// check is the journalist's to fix.
+function citedFiles(request: Record<string, unknown>): Array<{ sha256: string; contentRef: string }> {
+	const cited = new Map<string, string>();
+	const add = (item: unknown) => {
+		const { content_ref: contentRef, content_sha256: digest } = (item ?? {}) as Record<string, unknown>;
+		const key = String(digest);
+		if (!cited.has(key)) cited.set(key, String(contentRef));
+	};
+	for (const evidence of Array.isArray(request.evidence) ? request.evidence : []) {
+		add(evidence);
+		const derivatives = (evidence as { derivatives?: unknown })?.derivatives;
+		for (const derivative of Array.isArray(derivatives) ? derivatives : []) add(derivative);
+	}
+	if (cited.size > MOST_DIGESTS) {
+		throw new EvidenceFileError([`the batch cites ${cited.size} evidence files, more than the ${MOST_DIGESTS} the newsroom accepts in one submission; rebuild the batch with fewer`]);
+	}
+	return [...cited].map(([sha256, contentRef]) => ({ sha256, contentRef }));
+}
+
+// Step 3, one file: the file, or why it cannot be sent.
+async function readEvidenceFile(root: string, digest: string, contentRef: string): Promise<EvidenceFile | string> {
+	const named = `evidence file ${contentRef.slice(0, 300)}`;
+	if (!SHA256_HEX.test(digest)) return `${named}: the batch records no valid SHA-256 for it; rebuild the batch`;
+	let real: string;
+	try {
+		real = await realpath(resolve(root, contentRef));
+	} catch {
+		return `${named}: it is not in the case folder; restore it, or rebuild the batch without it`;
+	}
+	if (!EVIDENCE_ROOTS.some((folder) => real.startsWith(join(root, folder) + sep))) {
+		return `${named}: it is not in the case's research/ or evidence/ folder, and only evidence files are sent to the newsroom; rebuild the batch without it`;
+	}
+	let handle;
+	try {
+		// No symlink at the last component; no wait on a FIFO.
+		handle = await open(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		return `${named}: it cannot be opened (${(error as NodeJS.ErrnoException).code ?? 'error'}); make it a readable file inside the case`;
+	}
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) return `${named}: it is not a regular file; rebuild the batch without it`;
+		if (stat.size > MOST_FILE_BYTES) return `${named}: it is ${megabytes(stat.size)} MB, too large to send to the newsroom; shrink it, or rebuild the batch without it`;
+		const bytes = await handle.readFile();
+		if (sha256(bytes) !== digest) return `${named}: its SHA-256 does not match the one the batch records; restore the file the batch was built from, or rebuild and approve the batch again`;
+		return { sha256: digest, contentRef, name: basename(contentRef), bytes };
+	} catch (error) {
+		return `${named}: it cannot be read (${(error as NodeJS.ErrnoException).code ?? 'error'})`;
+	} finally {
+		await handle.close().catch(() => undefined);
+	}
+}
+
+// Step 3: realpath inside the case's research/ or evidence/, opened without following a
+// symlink, a regular file on the handle, read whole, its SHA-256 the digest.
+// Every file that fails is one reason of one EvidenceFileError.
+async function readEvidenceFiles(caseDir: string, cited: Array<{ sha256: string; contentRef: string }>): Promise<EvidenceFile[]> {
+	const root = await realpath(caseDir);
+	const files: EvidenceFile[] = [];
+	const reasons: string[] = [];
+	for (const { sha256: digest, contentRef } of cited) {
+		const read = await readEvidenceFile(root, digest, contentRef);
+		if (typeof read === 'string') reasons.push(read);
+		else files.push(read);
+	}
+	if (reasons.length > 0) throw new EvidenceFileError(reasons);
+	return files;
+}
+
+// Step 4: which of `digests` the case on the service lacks, and the upload
+// size limit. A service without the tool stops (EVIDENCE_UPLOAD_UNSUPPORTED);
+// a tool refusal or an answer outside the contract (`file_checks`: each digest
+// exactly once, with a boolean `is_present`; a positive integer
+// `max_upload_bytes`) is a service failure.
+export async function prepareEvidenceUpload(client: EditorialClient, caseRef: string, digests: string[], signal?: AbortSignal): Promise<{ absent: Set<string>; maxUploadBytes: number }> {
+	if (!(await client.offers(EVIDENCE_TOOL, signal))) throw new EditorialError(EVIDENCE_UPLOAD_UNSUPPORTED);
+	let answer: Record<string, unknown>;
+	try {
+		answer = await client.call(EVIDENCE_TOOL, { case_id: caseRef, digests }, signal);
+	} catch (error) {
+		// Case not found, access denied: the service will not check this case.
+		if (error instanceof EditorialToolError) throw new EditorialError(`the newsroom would not check this case's evidence files: ${error.message}`);
+		throw error;
+	}
+	const wanted = new Set(digests);
+	const present = new Map<string, boolean>();
+	const checks = answer.file_checks;
+	const limit = answer.max_upload_bytes;
+	const sound = Array.isArray(checks) && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 &&
+		checks.every((entry) => {
+			const { sha256: digest, is_present: isPresent } = (entry ?? {}) as Record<string, unknown>;
+			if (typeof digest !== 'string' || !wanted.has(digest) || present.has(digest) || typeof isPresent !== 'boolean') return false;
+			present.set(digest, isPresent);
+			return true;
+		}) && present.size === wanted.size;
+	if (!sound) throw new EditorialError(`${EVIDENCE_TOOL}: the Editorial MCP answered outside the contract`);
+	return { absent: new Set([...present].filter(([, isPresent]) => !isPresent).map(([digest]) => digest)), maxUploadBytes: limit as number };
+}
+
+// Step 5, one file. 2xx: done. A FastAPI 422 with the name: resent once
+// without it. 413, digest_mismatch, a FastAPI 422 without the name:
+// EvidenceFileError. 400 or EditorialUnreachable: retried once, then a
+// service failure. 403 access_denied, 404, 503, anything else: EditorialError
+// with the server's message.
+async function uploadEvidenceFile(client: EditorialClient, caseRef: string, file: EvidenceFile, signal?: AbortSignal): Promise<void> {
+	const named = `evidence file ${file.contentRef.slice(0, 300)}`;
+	let withName = true;
+	let retried = false;
+	for (;;) {
+		let answer: UploadAnswer;
+		try {
+			answer = await client.putEvidenceFile(caseRef, file, withName, signal);
+		} catch (error) {
+			if (error instanceof EditorialUnreachable && !retried) {
+				retried = true;
+				continue;
+			}
+			throw error;
+		}
+		const { status, code } = answer;
+		const said = answer.message ? `: ${answer.message}` : '';
+		if (status >= 200 && status < 300) return;
+		if (status === 422 && answer.fastApi && withName) {
+			withName = false;
+			continue;
+		}
+		if (status === 400 && !retried) {
+			retried = true;
+			continue;
+		}
+		if (status === 413) throw new EvidenceFileError([`${named}: the newsroom refused it as too large${said}; shrink it, or rebuild the batch without it`]);
+		// The bytes matched here before they were sent: they changed on the way.
+		if (status === 422 && code === 'digest_mismatch') throw new EvidenceFileError([`${named}: the newsroom received other bytes than were sent${said}; submit again, and if it happens again, send it without a proxy in between or report it to the newsroom`]);
+		// Refused even without its name: the request itself, not the file's content.
+		if (status === 422 && answer.fastApi) throw new EvidenceFileError([`${named}: the newsroom refused the upload request${said}; report it to the newsroom, or rebuild the batch without the file`]);
+		if (status === 404) throw new EditorialError(`the newsroom does not know this case for evidence uploads (HTTP 404${said}): the case's registration here does not match the service`);
+		if (status === 403) throw new EditorialError(`the newsroom refused access to this case's evidence (HTTP 403${said})`);
+		throw new EditorialError(`the newsroom could not take an evidence file (HTTP ${status}${said})`);
+	}
+}
+
+// Step 5: a file over the limit is refused locally, before anything is sent.
+// Then UPLOADS_AT_ONCE at a time. After the first failure no new upload
+// starts and the running ones finish; then a service failure is thrown if
+// there was one, else one EvidenceFileError with every file's reason.
+async function uploadEvidenceFiles(client: EditorialClient, caseRef: string, files: EvidenceFile[], maxUploadBytes: number, signal?: AbortSignal): Promise<void> {
+	const oversized = files.filter((file) => file.bytes.byteLength > maxUploadBytes);
+	if (oversized.length > 0) {
+		throw new EvidenceFileError(oversized.map((file) =>
+			`evidence file ${file.contentRef.slice(0, 300)}: it is ${megabytes(file.bytes.byteLength)} MB, over the newsroom's limit of ${megabytes(maxUploadBytes)} MB; shrink it, or rebuild the batch without it`));
+	}
+	const queue = [...files];
+	const reasons: string[] = [];
+	let failure: { error: unknown } | undefined;
+	const worker = async () => {
+		while (!failure && reasons.length === 0 && queue.length > 0) {
+			const file = queue.shift()!;
+			try {
+				await uploadEvidenceFile(client, caseRef, file, signal);
+			} catch (error) {
+				if (error instanceof EvidenceFileError) reasons.push(...error.reasons);
+				else failure ??= { error };
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(UPLOADS_AT_ONCE, files.length) }, worker));
+	if (failure) throw failure.error;
+	if (reasons.length > 0) throw new EvidenceFileError(reasons);
+}
+
+// Steps 2–5. No cited file: nothing to ask, and the tool is not needed.
+async function sendEvidence(client: EditorialClient, caseRef: string, caseDir: string, request: Record<string, unknown>, signal?: AbortSignal): Promise<void> {
+	const cited = citedFiles(request);
+	if (cited.length === 0) return;
+	let files = await readEvidenceFiles(caseDir, cited);
+	const { absent, maxUploadBytes } = await prepareEvidenceUpload(client, caseRef, files.map((file) => file.sha256), signal);
+	// The files the service holds are let go.
+	files = files.filter((file) => absent.has(file.sha256));
+	await uploadEvidenceFiles(client, caseRef, files, maxUploadBytes, signal);
+}
+
 export type SubmitDeps = {
 	client: EditorialClient;
 	// The reference ensureCaseRegistered validated at the start.
@@ -667,6 +949,17 @@ export async function submitCase(deps: SubmitDeps): Promise<SubmitOutcome> {
 		rmSync(scratch, { recursive: true, force: true });
 	}
 	const key = build.request_sha256;
+	// A resumed submission's uploads finished before its intent was recorded.
+	if (!resumed) {
+		try {
+			await sendEvidence(client, caseRef, caseDir, build.request, signal);
+		} catch (error) {
+			if (!(error instanceof EvidenceFileError)) throw error;
+			// Nothing is pending yet: the refusal is recorded without an intent.
+			await recordInCase(runPackage, ['blocked', caseDir, '--package-sha256', key, '--before-begin'], { errors: error.reasons });
+			return { state: 'blocked', errors: error.reasons };
+		}
+	}
 	await recordInCase(runPackage, ['begin', caseDir, '--package-sha256', key, '--batch-id', batchId]);
 	const info = () => held(client, 'get_knowledge_batch_info', { batch_id: batchId }, signal);
 	let stored = resumed ? await info() : undefined;

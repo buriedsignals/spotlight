@@ -51,7 +51,7 @@ export function editorialTools(ask: EditorialAsk): ToolDefinition[] {
 		tool(ask, 'coverage', 'Newsroom coverage', `The coverage report for an approved record: what the newsroom has published on it and what its knowledge base holds. ${UNTRUSTED}`,
 			Type.Object({ record_id: recordId }, { additionalProperties: false })),
 		tool(ask, 'newsroom_submit', 'Submit the case to the newsroom',
-			'At Ingest, after the member approved the batch and requested ingestion on the page: the harness sends the approved batch to the newsroom (start_case_review), reads its review status and records the receipts in receipts/; the newsroom\'s review page opens in the member\'s browser. A batch the newsroom refuses leaves the case at Ingest with the reasons. Then resolve again.',
+			'At Ingest, after the member approved the batch and requested ingestion on the page: the harness uploads the evidence files the batch cites that the newsroom lacks, sends the approved batch to the newsroom (start_case_review), reads its review status and records the receipts in receipts/; the newsroom\'s review page opens in the member\'s browser. A batch the newsroom refuses, or one with an evidence file the member must fix first, leaves the case at Ingest with the reasons. Then resolve again.',
 			Type.Object({}, { additionalProperties: false })),
 	];
 }

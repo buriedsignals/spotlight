@@ -6,7 +6,7 @@
   python3 scripts/newsroom-package.py request {CASE_DIR} --case-id ID --batch-id ID --out FILE
   python3 scripts/newsroom-package.py begin {CASE_DIR} --package-sha256 SHA --batch-id ID
   python3 scripts/newsroom-package.py pending {CASE_DIR}
-  python3 scripts/newsroom-package.py blocked {CASE_DIR} --package-sha256 SHA  < errors JSON
+  python3 scripts/newsroom-package.py blocked {CASE_DIR} --package-sha256 SHA [--before-begin]  < errors JSON
   python3 scripts/newsroom-package.py complete {CASE_DIR} --package-sha256 SHA --batch-id ID  < receipts JSON
 
 Newsroom edition only (``knowledge_destination.mode`` is ``newsroom``), for an
@@ -34,7 +34,10 @@ of the request) before start_case_review is called, and refuses unless the
 member requested ingestion on the ingest page; ``blocked`` or ``complete``
 then resolves that intent. The service stores a batch id at most once, so a
 pending intent left by a crash is resolved by asking the service whether it
-holds that batch. ``complete`` writes the receipts, the submission state and
+holds that batch. ``blocked --before-begin`` records an evidence file the
+journalist must fix, found before ``begin`` (the harness uploads the cited
+files first): it needs no intent and refuses while one is pending.
+``complete`` writes the receipts, the submission state and
 the completed ingest marker (destination ``newsroom``); the phase then seals
 it.
 
@@ -133,7 +136,9 @@ def _require_requested(case: Path, descriptor: int) -> None:
     status = status_for(case, load_state(case, descriptor), descriptor)
     detail = status.get("ingest") or {}
     if status.get("next_phase") != "ingest" or detail.get("resume_at") != "ingest":
-        raise Refused("ingestion has not been requested")
+        raise Refused("ingestion has not been requested, or the request was taken back because the approved "
+                      "case changed since (for example an evidence file the batch cites); request ingestion "
+                      "again on the ingest page")
 
 
 def _object(raw: str, what: str) -> dict[str, Any]:
@@ -271,16 +276,25 @@ def _require_intent(case: Path, descriptor: int, package_sha256: str) -> None:
         raise Refused("no submission of this package is pending")
 
 
-def blocked(case: Path, package_sha256: str, payload: dict[str, Any]) -> dict[str, Any]:
+def blocked(case: Path, package_sha256: str, payload: dict[str, Any], before_begin: bool = False) -> dict[str, Any]:
+    """Resolves the pending intent as refused, or, ``before_begin``, records an
+    evidence file the journalist must fix, found before any intent: then the
+    member's request must stand and no submission may be pending."""
     _require_newsroom()
     _require_key(package_sha256)
     errors = payload.get("errors")
     if not isinstance(errors, list):
         raise Refused("errors must be a list")
-    reasons = [{"check": "service", "reason": str(error)} for error in errors[:200]] or [
+    check = "evidence_file" if before_begin else "service"
+    reasons = [{"check": check, "reason": str(error)} for error in errors[:200]] or [
         {"check": "unknown", "reason": "the service rejected the batch without a reason"}]
     with transaction(case) as descriptor:
-        _require_intent(case, descriptor, package_sha256)
+        if before_begin:
+            _require_requested(case, descriptor)
+            if (_read_data(case, descriptor, SUBMISSION) or {}).get("state") == "pending":
+                raise Refused("a submission is pending; it must be resolved before another is refused")
+        else:
+            _require_intent(case, descriptor, package_sha256)
         record = {"schema_version": "1.0", "state": "blocked", "package_sha256": package_sha256,
                   "integrity_failures": reasons, "at": _now()}
         atomic_write_files(case, {SUBMISSION: _json_bytes(record)}, data_descriptor=descriptor)
@@ -345,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--package-sha256", required=True)
         if name != "blocked":
             command.add_argument("--batch-id", required=True)
+    sub.choices["blocked"].add_argument("--before-begin", action="store_true")
     args = parser.parse_args(argv)
     case = Path(args.case_dir).resolve()
     try:
@@ -360,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "begin":
             result = begin(case, args.package_sha256, args.batch_id)
         elif args.command == "blocked":
-            result = blocked(case, args.package_sha256, _object(sys.stdin.read(), "the rejection"))
+            result = blocked(case, args.package_sha256, _object(sys.stdin.read(), "the rejection"), args.before_begin)
         else:
             result = complete(case, args.package_sha256, args.batch_id, _object(sys.stdin.read(), "the receipts"))
     except (Refused, OrchestrationError, OSError) as exc:

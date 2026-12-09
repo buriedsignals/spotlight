@@ -505,7 +505,7 @@ function newsroomSubmission(submission) {
     { "aria-labelledby": "submission-heading" },
     el("h2", { id: "submission-heading", text: "Submission to the newsroom" }),
     submission.state === "blocked"
-      ? [el("p", { text: "The newsroom refused the batch. The case stays at Ingest." }), list(submission.reasons, "No reason was given.")]
+      ? [el("p", { text: "The batch was not accepted: the newsroom refused it, or an evidence file it cites must be fixed first. The case stays at Ingest." }), list(submission.reasons, "No reason was given.")]
       : el("p", { text: `Submitted. Review status: ${submission.review_state || "pending"}. The receipts are in the case's receipts folder.` }),
   );
 }
