@@ -98,7 +98,15 @@ class NewsroomPackage(GATES.CaseFixture):
         seam = ROOT / "scripts" / "spotlight-orchestration.py"
         status = json.loads(self.run_seam("status", "--json", str(case), script=seam).stdout)
         # The steps name the command a runtime without the harness submits with.
-        self.assertIn("node harness/pi/src/newsroom-submit.ts {CASE_DIR}", status["newsroom_edition"])
+        note = status["newsroom_edition"]
+        self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-submit.ts {CASE_DIR}`", note)
+        # A run without the launcher signs in itself: the agent runs it in the
+        # background, passes the sign-in address on, and never handles a token.
+        self.assertIn("in the background", note)
+        self.assertIn("`SPOTLIGHT_SIGN_IN_URL: `", note)
+        for code in ("Exit 0:", "Exit 2:", "Exit 3:", "Exit 4:", "Exit 5:"):
+            self.assertIn(code, note)
+        self.assertNotIn("token", note.lower())
         solo = self.root / "solo-config.json"
         solo.write_text(json.dumps({"knowledge_destination": {"mode": "solo"}}), encoding="utf-8")
         plain = subprocess.run([sys.executable, str(seam), "status", "--json", str(case)], capture_output=True, text=True,

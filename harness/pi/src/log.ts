@@ -16,6 +16,30 @@ export function redactor(secrets: Iterable<string | undefined>): (text: string) 
 	return (text) => values.reduce((current, value) => current.split(value).join(REDACTED), text);
 }
 
+// A live set of secrets: one per process on a path that obtains secrets as it
+// runs (a sign-in's tokens, codes and PKCE verifier). Whoever handles a secret
+// adds it; every writer redacts with the set as it is at that moment.
+export class Redactor {
+	readonly #values = new Set<string>();
+	#sorted: string[] | undefined;
+
+	constructor(secrets: Iterable<string | undefined> = []) {
+		for (const secret of secrets) this.add(secret);
+	}
+
+	add(secret: string | undefined): void {
+		if (!secret || secret.length < MIN_REDACTED_LENGTH || this.#values.has(secret)) return;
+		this.#values.add(secret);
+		this.#sorted = undefined;
+	}
+
+	redact = (text: string): string => {
+		// Longest first, so a secret that contains another is replaced whole.
+		this.#sorted ??= [...this.#values].sort((a, b) => b.length - a.length);
+		return this.#sorted.reduce((current, value) => current.split(value).join(REDACTED), text);
+	};
+}
+
 // Redacts a child's stderr line by line, so a secret split across two chunks
 // is still caught. A trailing partial line is flushed when the stream ends.
 export function redactingLines(redact: (text: string) => string): Transform {
