@@ -284,7 +284,7 @@ NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} (--selec
 - One release per case can be pending. A pending release is reopened, never
   replaced: if it selects the same records the run reports it as
   `already_pending`, otherwise as `other_release_pending` (exit 3). Its review
-  page opens either way. A `conflict`, or an answer lost on the way, is
+  page opens either way, or a `notice` says why it did not. A `conflict`, or an answer lost on the way, is
   recovered the same way, from `get_case_info`, with no second attempt.
 - The newsroom stages the release; an editor approves or rejects it on the
   review page the command opens. Each release is a complete snapshot:
@@ -302,8 +302,8 @@ Settings, sign-in and output are the submit command's. Exit codes:
 | 0 | Listed, or the requested release is pending review (`staged` or `already_pending`). A `notice` is for the member. |
 | 3 | Nothing was staged, or not the requested release: a refusal by the command or the newsroom, nothing admitted yet, a case never submitted, another release pending, or a tool error such as access denied. |
 | 4 | The sign-in did not happen or was refused, as for submit. |
-| 5 | The newsroom's service could not be used, or it does not offer publication review yet. |
-| 2 | A setting or an argument is wrong. Nothing was sent. |
+| 5 | The newsroom's service could not be used, or it does not offer publication review yet, or the case's own record could not be checked or written. |
+| 2 | A setting or an argument is wrong, or the case could not record a release (`newsroom-package.py release-check`: an install not in newsroom mode, for one). Nothing was sent. |
 
 ### Sign-in
 

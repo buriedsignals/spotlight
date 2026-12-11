@@ -19,14 +19,17 @@
 // Exit codes: 0 listed, or the requested release is pending review; 3
 // nothing staged, or not the requested release (the reasons are in the
 // outcome); 4 the sign-in did not happen or was refused; 5 the service could
-// not be used; 2 a usage or setting error, with the reason on stderr.
+// not be used, or the case's own record could not be checked or written; 2 a
+// usage or setting error, with the reason on stderr and nothing sent (a case
+// that could not record the release is one).
 //
 // It runs on Node's built-ins alone: no `npm install`.
 import { statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { listRoots, stageRelease } from './editorial-release.ts';
 import type { Selection } from './editorial-release.ts';
-import { readCaseReference } from './editorial.ts';
+import { CaseRecordError, readCaseReference } from './editorial.ts';
+import type { RunPackage } from './editorial.ts';
 import type { Redactor } from './log.ts';
 import { Usage, newsroomSession, runCommand, written } from './newsroom-command.ts';
 import type { CommandOptions } from './newsroom-command.ts';
@@ -54,6 +57,24 @@ export function parseArgs(argv: readonly string[]): ReleaseArgs {
 	throw new Usage(USAGE);
 }
 
+// Before anything is sent, the case's own check that it could record the
+// release (newsroom-package.py release-check), so a release is not staged
+// that this case cannot record. A refusal, unusable case storage included, is
+// a Usage error (exit 2, nothing sent); a check that did not run to an answer
+// (no Python, a crash) is a CaseRecordError (exit 5).
+export async function checkCaseCanRecord(runPackage: RunPackage, caseDir: string): Promise<void> {
+	let result: Awaited<ReturnType<RunPackage>>;
+	try {
+		result = await runPackage(['release-check', caseDir]);
+	} catch (error) {
+		throw new CaseRecordError(`the case could not check that it can record a release: ${(error as Error).message}`);
+	}
+	if (result.code === 0) return;
+	const refused = /^newsroom-package: refused: (.+)$/m.exec(result.stderr)?.[1];
+	if (result.code === 2 && refused) throw new Usage(`this case cannot record a release, so nothing was sent: ${refused.slice(0, 500)}`);
+	throw new CaseRecordError(`the case could not check that it can record a release: ${(result.stderr || result.stdout).trim().slice(-1500)}`);
+}
+
 async function release(argv: readonly string[], env: NodeJS.ProcessEnv, options: CommandOptions, redactor: Redactor): Promise<number> {
 	const args = parseArgs(argv);
 	const { url, client, runPackage, openReview } = newsroomSession('newsroom-release', env, options, redactor);
@@ -64,6 +85,7 @@ async function release(argv: readonly string[], env: NodeJS.ProcessEnv, options:
 		await say({ state: 'refused', reasons: [NEVER_SUBMITTED] });
 		return 3;
 	}
+	if (args.mode === 'stage') await checkCaseCanRecord(runPackage, args.caseDir);
 	await client.connect();
 	const deps = { client, caseRef: reference.case_ref, caseDir: args.caseDir, runPackage, openReview };
 	const outcome = args.mode === 'list' ? await listRoots(deps) : await stageRelease(deps, args.selection);

@@ -159,7 +159,9 @@ test('a pending release with other records stops the run with the differences an
 		release_id: pending.release_id,
 		only_in_pending: [],
 		only_in_request: [A1],
-		reasons: (other as { reasons: string[] }).reasons,
+		reasons: [
+			'another release of this case is pending review, with other records than requested, so nothing was staged. Its review page was opened: an editor approves or rejects it there. Once it is decided, run this again.',
+		],
 		review_opened: true,
 	});
 	// A selection the command would refuse does not hide the pending release.
@@ -275,6 +277,19 @@ test('nothing admitted: --list says so and staging is refused; a review page tha
 	assert.equal(outcome.review_opened, false);
 	assert.match(outcome.notice!, new RegExp(`Open the newsroom's home page, ${new URL(headless.newsroom.url).origin}/,`));
 	assert.equal(headless.receipts.length, 1);
+});
+
+test('a pending release with other records whose page cannot be opened says so in its reasons and its notice', async (t) => {
+	const headless = await setup(t, { opening: 'failed' });
+	staged(await headless.stage({ ids: [C1] }));
+	const other = await headless.stage({ ids: [C1, A1] });
+	assert.equal(other.state, 'other_release_pending');
+	const { reasons, review_opened, notice } = other as { reasons: string[]; review_opened: boolean; notice?: string };
+	assert.equal(review_opened, false);
+	assert.match(reasons[0], /Its review page was not opened \(see the notice\): an editor approves or rejects it there/);
+	assert.doesNotMatch(reasons[0], /page was opened/);
+	assert.match(notice!, new RegExp(`Open the newsroom's home page, ${new URL(headless.newsroom.url).origin}/,`));
+	assert.equal(headless.newsroom.releases.size, 1);
 });
 
 test('the latest approved release is the one approved last: --list marks its records and a new release lists what it leaves out of it', async (t) => {
