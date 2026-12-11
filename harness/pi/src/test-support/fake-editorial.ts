@@ -6,7 +6,11 @@
 // id (create_ids), refuses a case id or a batch id it already holds, lists its
 // tools (tools/list), and answers 404 on a session it ended. It keeps the
 // evidence files uploaded to each case (PUT <url>/cases/{case}/evidence-files/{sha256})
-// and reports them through prepare_evidence_upload.
+// and reports them through prepare_evidence_upload. For publication review it
+// holds each case's admitted records (`admit`) and its releases: one pending
+// per case, staged with start_publication_review under the newsroom's
+// event-membership rule, and decided by the test (`decide`) as the review
+// page would.
 //
 // With `oauth`, it is also its own authorization server, as Field Press is
 // (a FastMCP OAuth proxy): protected-resource and authorization-server
@@ -22,8 +26,9 @@ import type { AddressInfo } from 'node:net';
 
 // `httpStatus`: answer the call with that HTTP status; `unstructured`: a text
 // result with no structuredContent; `rejected`: the service refused the batch
-// (an error result whose structured content lists the reasons).
-export type ToolAnswer = Record<string, unknown> | { isError: true; text: string } | { rejected: string[] } | { httpStatus: number } | { unstructured: string };
+// (an error result whose structured content lists the reasons, with a
+// release refusal's `category`).
+export type ToolAnswer = Record<string, unknown> | { isError: true; text: string } | { rejected: string[]; category?: string } | { httpStatus: number } | { unstructured: string };
 export type ToolHandler = (args: Record<string, unknown>, index: number) => ToolAnswer;
 
 // How the fake answers /mcp/authorize: a redirect with a code, or with
@@ -111,17 +116,126 @@ export type FakeEditorial = {
 	readonly mostUploadsAtOnce: number;
 	// The digests of the files each case holds.
 	files: Map<string, Set<string>>;
+	// Admits record versions to a case, as an approved batch would.
+	admit(caseId: string, records: KnowledgeRecords): void;
+	// The releases staged, by id.
+	releases: Map<string, FakeRelease>;
+	// Decides a pending release, as an editor on the review page would.
+	decide(releaseId: string, decision: 'approved' | 'rejected', reason?: string): void;
+	// The default answer to a tool call, for a handler that wraps it.
+	serve(tool: string, args: Record<string, unknown>): ToolAnswer;
 	close(): Promise<void>;
 };
 
 export const FAKE_REVIEW_URL = 'https://editorial.newsroom.example/cases/case/batches/batch/review';
 
-// What the service holds: the cases registered and the batches stored.
-type Held = { cases: Map<string, string>; batches: Map<string, string>; issued: number; files: Map<string, Set<string>> };
+// ── Publication review ──
+// Admitted records in get_case_knowledge's shape, by collection (claims,
+// events, story_arcs, claim_event_memberships, ...): every version admitted.
+export type KnowledgeRecords = Record<string, Array<Record<string, unknown>>>;
+export type FakeRef = { id: { type: string; uuid: string }; version: number };
+export type FakeRelease = {
+	id: string;
+	caseId: string;
+	status: 'pending' | 'approved' | 'rejected';
+	refs: Array<{ ref: FakeRef; is_selected: boolean }>;
+	digest: string;
+	warnings: Array<Record<string, unknown>>;
+	createdAt: string;
+	approvedAt?: string;
+	reason?: string;
+};
+
+const PROVENANCE = { method: 'agent_candidate', model: 'fake-model' };
+export const ref = (type: string, uuid: string, version = 1): FakeRef => ({ id: { type, uuid }, version });
+// Records as get_case_knowledge returns them.
+export const fakeClaim = (id: string, version: number, proposition: string) =>
+	({ id, version, provenance: PROVENANCE, proposition, language: 'en', statement: { subject: { text: 'Acme' }, predicate: 'paid' } });
+export const fakeEvent = (id: string, version: number, action: string, actors = ['Acme']) =>
+	({ id, version, provenance: PROVENANCE, language: 'en', actors: actors.map((name) => ({ name, role: 'agent' })), action });
+export const fakeStoryArc = (id: string, version: number, title: string) => ({ id, version, provenance: PROVENANCE, language: 'en', title, description: `${title}, as reported.` });
+export const fakeMembership = (id: string, version: number, claim: FakeRef, event: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, event_ref: event });
+export const fakeAssessment = (id: string, version: number, claim: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, verdict: 'verified' });
+
+// What the service holds: the cases registered, the batches stored, the
+// records admitted and the releases staged.
+type Held = {
+	cases: Map<string, string>;
+	batches: Map<string, string>;
+	issued: number;
+	files: Map<string, Set<string>>;
+	knowledge: Map<string, KnowledgeRecords>;
+	releases: Map<string, FakeRelease>;
+	clock: number;
+};
+
+const ROOTS: Record<string, string> = { claim: 'claims', event: 'events', story_arc: 'story_arcs' };
+// Each record ID at its highest version.
+const currentOf = (records: Array<Record<string, unknown>> = []) => {
+	const current = new Map<string, Record<string, unknown>>();
+	for (const record of records) if (((current.get(String(record.id))?.version as number) ?? 0) < (record.version as number)) current.set(String(record.id), record);
+	return [...current.values()];
+};
+const sameRef = (a: FakeRef, b: FakeRef) => a.id.type === b.id.type && a.id.uuid === b.id.uuid && a.version === b.version;
+
+// start_publication_review's checks and inclusion, as the newsroom's
+// releases/building.py: admitted roots, one version per record, each event
+// with a current claim-event membership to a selected claim version; current
+// memberships whose two records are selected come along.
+function stageRelease(records: KnowledgeRecords, refs: FakeRef[]): { errors: string[]; included: FakeRef[]; warnings: Array<Record<string, unknown>> } {
+	const errors: string[] = [];
+	refs.forEach((selected, index) => {
+		const collection = ROOTS[selected.id.type];
+		if (!collection) errors.push(`refs[${index}]: ${selected.id.type} is not a selectable record type`);
+		else if (!(records[collection] ?? []).some((record) => record.id === selected.id.uuid && record.version === selected.version)) {
+			errors.push(`refs[${index}]: ${selected.id.type} ${selected.id.uuid} version ${selected.version} is not admitted in this case`);
+		}
+	});
+	if (new Set(refs.map((each) => each.id.uuid)).size !== refs.length) errors.push('refs: one version per record');
+	const memberships = currentOf(records.claim_event_memberships);
+	const selectedOne = (candidate: unknown) => refs.some((each) => sameRef(each, candidate as FakeRef));
+	refs.forEach((selected, index) => {
+		if (selected.id.type !== 'event') return;
+		const citing = memberships.filter((membership) => sameRef(membership.event_ref as FakeRef, selected));
+		if (!citing.some((membership) => selectedOne(membership.claim_ref))) {
+			errors.push(`refs[${index}]: event ${selected.id.uuid} version ${selected.version} needs a claim-event membership in the release`);
+		}
+	});
+	const dependents = [...memberships, ...currentOf(records.event_story_arc_memberships)]
+		.filter((record) => ['claim_ref', 'event_ref', 'story_arc_ref'].filter((key) => key in record).every((key) => selectedOne(record[key])))
+		.map((record) => ref('claim_ref' in record ? 'claim_event_membership' : 'event_story_arc_membership', String(record.id), record.version as number));
+	const warnings = refs.flatMap((selected) => {
+		const latest = Math.max(...(records[ROOTS[selected.id.type]] ?? []).filter((record) => record.id === selected.id.uuid).map((record) => record.version as number));
+		return latest > selected.version
+			? [{ code: 'superseded_selection', selected_ref: selected, latest_ref: { ...selected, version: latest }, message: `${selected.id.type} ${selected.id.uuid} version ${selected.version} is not its latest admitted version ${latest}` }]
+			: [];
+	});
+	return { errors, included: dependents, warnings };
+}
 
 function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): Record<string, ToolHandler> {
 	const missing = (what: string) => ({ isError: true as const, text: `no such ${what}` });
-	const caseInfo = (id: string) => ({ id, name: held.cases.get(id), organization_id: '00000000-0000-4000-8000-0000000000aa', batch_infos: [] });
+	const releaseInfo = (release: FakeRelease) => ({
+		id: release.id,
+		case_id: release.caseId,
+		status: release.status,
+		created_by: 'journalist@newsroom.example',
+		created_at: release.createdAt,
+		digest: release.digest,
+		approved_at: release.approvedAt ?? null,
+		predecessor_id: null,
+		decision: release.status === 'pending' ? null : { decided_by: 'editor@newsroom.example', decided_at: release.approvedAt ?? release.createdAt, reason: release.reason ?? null },
+	});
+	const releaseAnswer = (release: FakeRelease) => ({ release_info: releaseInfo(release), refs: release.refs, document: { records: {} }, warnings: release.warnings, review_url: reviewUrl() });
+	const caseInfo = (id: string) => ({
+		id,
+		name: held.cases.get(id),
+		organization_id: '00000000-0000-4000-8000-0000000000aa',
+		public_release_id: null,
+		published_at: null,
+		batch_infos: [],
+		release_infos: [...held.releases.values()].filter((release) => release.caseId === id).map(releaseInfo),
+	});
 	const batchInfo = (id: string) => ({ id, case_id: held.batches.get(id), status: 'submitted', created_by: 'journalist@newsroom.example', submitted_at: '2026-11-11T10:00:00Z' });
 	// The status read carries the review address too (fieldpress-app #42).
 	const batchStatus = (id: string) => ({ ...batchInfo(id), review_url: reviewUrl() });
@@ -151,6 +265,36 @@ function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): 
 			if (!held.cases.has(caseId)) return { isError: true, text: 'Case not found' };
 			const digests = [...new Set((args.digests as string[]) ?? [])];
 			return { file_checks: digests.map((sha256) => ({ sha256, is_present: held.files.get(caseId)?.has(sha256) ?? false })), max_upload_bytes: maxUploadBytes };
+		},
+		get_case_knowledge: (args) => (held.cases.has(String(args.case_id)) ? { records: held.knowledge.get(String(args.case_id)) ?? {}, superseded_references: [] } : missing('case')),
+		start_publication_review: (args) => {
+			const request = (args.request ?? {}) as { case_id?: string; release_id?: string; refs?: FakeRef[] };
+			const caseId = String(request.case_id);
+			const id = String(request.release_id);
+			if (!held.cases.has(caseId)) return { rejected: [`case_id: no case ${caseId}`] };
+			if (!Array.isArray(request.refs) || request.refs.length === 0) return { rejected: ['refs: at least one ref is required'] };
+			if (held.releases.has(id)) return { rejected: [`release_id: release ${id} is already stored`], category: 'conflict' };
+			if ([...held.releases.values()].some((release) => release.caseId === caseId && release.status === 'pending')) {
+				return { rejected: [`case ${caseId} already has a pending release; it must be approved or rejected first`], category: 'conflict' };
+			}
+			const staged = stageRelease(held.knowledge.get(caseId) ?? {}, request.refs);
+			if (staged.errors.length > 0) return { rejected: staged.errors };
+			const refs = [...request.refs.map((selected) => ({ ref: selected, is_selected: true })), ...staged.included.map((included) => ({ ref: included, is_selected: false }))];
+			const release: FakeRelease = {
+				id,
+				caseId,
+				status: 'pending',
+				refs,
+				digest: createHash('sha256').update(JSON.stringify([caseId, refs])).digest('hex'),
+				warnings: staged.warnings,
+				createdAt: new Date(Date.UTC(2026, 11, 1, 0, (held.clock += 1))).toISOString(),
+			};
+			held.releases.set(id, release);
+			return releaseAnswer(release);
+		},
+		get_release: (args) => {
+			const release = held.releases.get(String(args.release_id));
+			return release && release.caseId === String(args.case_id) ? releaseAnswer(release) : { isError: true, text: 'Release not found' };
 		},
 		get_knowledge_batch_info: (args) => (held.batches.has(String(args.batch_id)) ? batchStatus(String(args.batch_id)) : missing('batch')),
 		search_knowledge: (args) => ({
@@ -206,7 +350,7 @@ export async function startFakeEditorial(
 	const counts = new Map<string, number>();
 	let sessions = 0;
 	const ended = new Set<string>();
-	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), issued: 0, files: new Map() };
+	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), issued: 0, files: new Map(), knowledge: new Map(), releases: new Map(), clock: 0 };
 	const uploads: FakeEditorial['uploads'] = [];
 	let uploading = 0;
 	let mostUploadsAtOnce = 0;
@@ -449,8 +593,11 @@ export async function startFakeEditorial(
 				return;
 			}
 			if ('unstructured' in answer && typeof answer.unstructured === 'string') answer = { unstructured: answer.unstructured };
-			result = 'rejected' in answer && Array.isArray(answer.rejected)
-				? { content: [{ type: 'text', text: JSON.stringify({ errors: answer.rejected }) }], structuredContent: { errors: answer.rejected }, isError: true }
+			const refusal = 'rejected' in answer && Array.isArray(answer.rejected)
+				? { ...(typeof answer.category === 'string' ? { category: answer.category } : tool === 'start_publication_review' ? { category: 'invalid' } : {}), errors: answer.rejected }
+				: undefined;
+			result = refusal
+				? { content: [{ type: 'text', text: JSON.stringify(refusal) }], structuredContent: refusal, isError: true }
 				: 'isError' in answer && answer.isError === true
 				? { content: [{ type: 'text', text: answer.text }], isError: true }
 				: 'unstructured' in answer
@@ -502,6 +649,20 @@ export async function startFakeEditorial(
 			return mostUploadsAtOnce;
 		},
 		files: held.files,
+		admit: (caseId, records) => {
+			const kept = held.knowledge.get(caseId) ?? {};
+			for (const [collection, added] of Object.entries(records)) kept[collection] = [...(kept[collection] ?? []), ...added];
+			held.knowledge.set(caseId, kept);
+		},
+		releases: held.releases,
+		decide: (releaseId, decision, reason) => {
+			const release = held.releases.get(releaseId);
+			if (release?.status !== 'pending') throw new Error(`release ${releaseId} is not pending`);
+			release.status = decision;
+			if (decision === 'approved') release.approvedAt = new Date(Date.UTC(2026, 11, 2, 0, (held.clock += 1))).toISOString();
+			else release.reason = reason;
+		},
+		serve: (tool, args) => DEFAULTS[tool](args, 0),
 		close: () =>
 			new Promise<void>((done) => {
 				server.closeAllConnections();

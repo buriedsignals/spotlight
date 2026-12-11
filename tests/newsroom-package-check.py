@@ -140,6 +140,95 @@ class NewsroomPackage(GATES.CaseFixture):
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertNotIn("newsroom_edition", json.loads(plain.stdout))
 
+    def submitted(self, name: str) -> Path:
+        """A case whose batch was submitted: its ingest completed with destination newsroom."""
+        case = self.build(name, "ingest", "--clean", "--activated", "--proposal")
+        key, batch = "a" * 64, "00000000-0000-4000-8000-0000000ba7c4"
+        self.request_ingest(case)
+        self.run_seam("begin", str(case), "--package-sha256", key, "--batch-id", batch)
+        self.run_with("complete", str(case), "--package-sha256", key, "--batch-id", batch,
+                      payload={"receipts": {f"submission-{batch}.json": {"tool": "start_case_review"}}, "review_state": "submitted"})
+        return case
+
+    def test_a_release_receipt_is_written_once_for_a_registered_case_and_holds_only_what_it_may(self) -> None:
+        case = self.build("release", "ingest", "--clean", "--activated")
+        release_id = "00000000-0000-4000-8000-0000000e1ea5"
+        receipt = {"release_id": release_id, "status": "pending", "digest": "c" * 64, "created_at": "2026-12-01T00:01:00Z",
+                   "refs": [{"ref": {"id": {"type": "claim", "uuid": "aaaaaaaa-0000-4000-8000-000000000001"}, "version": 2}, "is_selected": True}],
+                   "warnings": [], "received_at": "2026-12-01T00:01:01Z"}
+        write = ("release", str(case), "--release-id", release_id)
+        reference = {"case_ref": "00000000-0000-4000-8000-00000000c0de", "title": "Case", "editorial_origin": "https://newsroom.example",
+                     "client_case_id": case.name}
+        # Never registered, or registered but never confirmed: nothing to record.
+        self.assertIn("never registered", self.run_with(*write, payload=receipt, expect=2).stderr)
+        self.run_with("register", str(case), payload={**reference, "confirmed": False})
+        self.assertIn("never registered", self.run_with(*write, payload=receipt, expect=2).stderr)
+        self.run_with("register", str(case), payload={**reference, "confirmed": True})
+        # The release document, people's emails or any other field are refused, and so is another release's receipt.
+        for extra, reason in (({"document": {}}, "does not hold document"), ({"created_by": "j@newsroom.example"}, "does not hold created_by"),
+                              ({"review_url": "https://newsroom.example/r"}, "does not hold review_url"),
+                              ({"release_id": "00000000-0000-4000-8000-0000000e1ea6"}, "another release"),
+                              ({"digest": "nope"}, "digest"), ({"refs": []}, "refs")):
+            self.assertIn(reason, self.run_with(*write, payload={**receipt, **extra}, expect=2).stderr)
+        self.assertIn("UUID4", self.run_with("release", str(case), "--release-id", "release-1", payload=receipt, expect=2).stderr)
+        before = sorted(path.relative_to(case) for path in case.rglob("*"))
+        self.assertEqual(json.loads(self.run_with(*write, payload=receipt).stdout),
+                         {"ok": True, "already_recorded": False, "receipt": f"receipts/release-{release_id}.json"})
+        path = case / "receipts" / f"release-{release_id}.json"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), receipt)
+        # Written once: a later run's receipt for the same release leaves it as it was.
+        self.assertTrue(json.loads(self.run_with(*write, payload={**receipt, "status": "approved"}).stdout)["already_recorded"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "pending")
+        # Only the receipt was added: no ingest marker, no submission state.
+        self.assertEqual(sorted(path.relative_to(case) for path in case.rglob("*")),
+                         sorted([*before, Path("receipts"), Path("receipts") / path.name]))
+        self.config.write_text(json.dumps({"knowledge_destination": {"mode": "solo"}}), encoding="utf-8")
+        self.assertIn("not in newsroom mode", self.run_with(*write, payload=receipt, expect=2).stderr)
+
+    def test_the_release_step_shows_only_on_a_newsroom_case_whose_batch_was_submitted(self) -> None:
+        case = self.submitted("released")
+        seam = ROOT / "scripts" / "spotlight-orchestration.py"
+        status = lambda: json.loads(self.run_seam("status", "--json", str(case), script=seam).stdout)
+        # Submitted, not yet sealed: still the ingest note.
+        self.assertNotIn("newsroom_release", status())
+        self.run_seam("decide-ingest", "completed", str(case), script=seam)
+        sealed = status()
+        self.assertEqual(sealed["next_phase"], "complete")
+        self.assertNotIn("newsroom_edition", sealed)
+        note = sealed["newsroom_release"]
+        self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list`", note)
+        for words in ("approved the batch in the newsroom", "`--select ID...`", "`--all`", "Never edit or invent an ID",
+                      "records left out of it stop being public", "in the background", "`SPOTLIGHT_SIGN_IN_URL: `",
+                      "Exit 0:", "Exit 2:", "Exit 3:", "Exit 4:", "Exit 5:"):
+            self.assertIn(words, note)
+        self.assertNotIn("token", note.lower())
+        # A solo install's status carries nothing more.
+        solo = self.root / "solo-config.json"
+        solo.write_text(json.dumps({"knowledge_destination": {"mode": "solo"}}), encoding="utf-8")
+        plain = subprocess.run([sys.executable, str(seam), "status", "--json", str(case)], capture_output=True, text=True,
+                               env={**os.environ, "SPOTLIGHT_CONFIG": str(solo)})
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotIn("newsroom_release", json.loads(plain.stdout))
+        # A completed case whose ingest went elsewhere gets no note.
+        from spotlight_orchestration import cli
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "data").mkdir(parents=True)
+        (elsewhere / "data" / "ingestion.json").write_text(json.dumps({"status": "completed", "destination": "wiki"}), encoding="utf-8")
+        completed = {"status": "completed", "next_phase": "complete", "ingest": {"state": "completed", "resume_at": "complete"}}
+        previous = os.environ.get("SPOTLIGHT_CONFIG")
+        os.environ["SPOTLIGHT_CONFIG"] = str(self.config)
+        try:
+            self.assertEqual(cli._with_newsroom_note(completed, str(elsewhere)), completed)
+            (elsewhere / "data" / "ingestion.json").write_text(json.dumps({"status": "completed", "destination": "newsroom"}), encoding="utf-8")
+            self.assertIn("newsroom_release", cli._with_newsroom_note(completed, str(elsewhere)))
+            declined = {**completed, "ingest": {"state": "declined", "resume_at": "complete"}}
+            self.assertEqual(cli._with_newsroom_note(declined, str(elsewhere)), declined)
+        finally:
+            if previous is None:
+                os.environ.pop("SPOTLIGHT_CONFIG", None)
+            else:
+                os.environ["SPOTLIGHT_CONFIG"] = previous
+
     def keep_ids(self, case: Path, ids: list[str], expect: int = 0) -> subprocess.CompletedProcess[str]:
         return self.run_with("ids", str(case), payload={"ids": ids}, expect=expect)
 

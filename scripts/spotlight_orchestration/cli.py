@@ -32,6 +32,7 @@ from . import (
 from .contract import RECORDABLE_ATTEMPTS
 from . import review
 from .dependencies import material_only_case
+from .resolver import load_ingestion_marker
 from .review import REVIEW_GATES, ReviewDigestChanged
 
 # Exit code the review server reads as "the record changed; reload the page".
@@ -154,16 +155,62 @@ NEWSROOM_INGEST = (
 )
 
 
+# A newsroom case whose batch was submitted (its ingest completed with
+# destination "newsroom"): the publication review step. Spotlight cannot know
+# when the newsroom admitted the batch, so the note is conditional.
+NEWSROOM_RELEASE = (
+    "Newsroom edition. This case's batch was submitted to the newsroom. Only when the journalist has approved "
+    "the batch in the newsroom and asks for a publication review: run "
+    "`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list` and go through the "
+    "listed claims, events and story arcs with the journalist. Each release is a complete snapshot: once an "
+    "editor approves it, it replaces the case's public context, and records left out of it stop being public. "
+    "Records marked in_last_approved are in the latest approved release, so they are public now (perhaps at an "
+    "older version) or will be once the case is published; tell the journalist which of them the choice would drop. "
+    "Then stage what the journalist chose: the same command with `--select ID...` (IDs exactly as --list "
+    "printed them) or with `--all`. Never edit or invent an ID. The command opens the review page; an editor "
+    "approves or rejects the release there, not you. "
+    "Run the command in the background and watch its output, because it may wait for the member and a "
+    "foreground command shows nothing until it exits. Allow it up to 20 minutes. If a line starting with "
+    "`SPOTLIGHT_SIGN_IN_URL: ` appears, give the member the address on that line exactly as printed and say "
+    "that a browser sign-in to the newsroom is needed; the command goes on by itself once they have signed in. "
+    "The line after it says whether a browser was opened: if one was, the member needs the address only if no "
+    "sign-in page appeared. If you cannot run commands in the background and no browser opens, ask the member "
+    "to run the same command in their own terminal. "
+    "Exit 0: listed, or the release is pending review; give the member any `notice`, `warnings`, `superseded`, "
+    "`left_out` records and `dropped_events`. Exit 3: nothing was staged, or another release is pending; give "
+    "the member the reasons and any `notice`, and stop. Exit 4: the sign-in did not happen; give the member the "
+    "message and stop. Exit 5: the newsroom's service could not be used; give the member the message, which "
+    "says what to change (in a sandboxed shell, the newsroom's host must be allowed on the network), and stop. "
+    "Exit 2: a setting or an argument is wrong; give the member the message and stop."
+)
+
+
+def _submitted_to_newsroom(status: dict[str, object], case_dir: str) -> bool:
+    ingest = status.get("ingest")
+    if status.get("next_phase") != "complete" or not isinstance(ingest, dict) or ingest.get("state") != "completed":
+        return False
+    try:
+        return load_ingestion_marker(Path(case_dir).resolve()).get("destination") == "newsroom"
+    except OrchestrationError:
+        return False
+
+
 def _with_newsroom_note(status: dict[str, object], case_dir: str) -> dict[str, object]:
-    # A case that holds only material has no analyst step and, in the
-    # newsroom edition, nothing to submit: the note would mislead.
-    if status.get("next_phase") != "ingest" or material_only_case(Path(case_dir).resolve()):
+    if status.get("next_phase") == "ingest":
+        # A case that holds only material has no analyst step and, in the
+        # newsroom edition, nothing to submit: the note would mislead.
+        if material_only_case(Path(case_dir).resolve()):
+            return status
+        key, note = "newsroom_edition", NEWSROOM_INGEST
+    elif _submitted_to_newsroom(status, case_dir):
+        key, note = "newsroom_release", NEWSROOM_RELEASE
+    else:
         return status
     try:
         newsroom = review.ingest_mode() == "newsroom"
     except OrchestrationError:
         return status
-    return {**status, "newsroom_edition": NEWSROOM_INGEST} if newsroom else status
+    return {**status, key: note} if newsroom else status
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, object] | None:

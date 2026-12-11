@@ -8,6 +8,7 @@
   python3 scripts/newsroom-package.py pending {CASE_DIR}
   python3 scripts/newsroom-package.py blocked {CASE_DIR} --package-sha256 SHA [--before-begin]  < errors JSON
   python3 scripts/newsroom-package.py complete {CASE_DIR} --package-sha256 SHA --batch-id ID  < receipts JSON
+  python3 scripts/newsroom-package.py release {CASE_DIR} --release-id ID  < release receipt JSON
 
 Newsroom edition only (``knowledge_destination.mode`` is ``newsroom``), for an
 activated case whose ingestion was requested on the ingest page. The Pi
@@ -40,6 +41,10 @@ files first): it needs no intent and refuses while one is pending.
 ``complete`` writes the receipts, the submission state and
 the completed ingest marker (destination ``newsroom``); the phase then seals
 it.
+
+``release`` writes receipts/release-<id>.json once for a release staged for
+the newsroom's Publication Review (harness/pi/src/newsroom-release.ts). The
+release state is the newsroom's; nothing reads the receipt back.
 
 Exit codes: 0 = done; 2 = refused (the reason is on stderr).
 """
@@ -346,6 +351,41 @@ def complete(case: Path, package_sha256: str, batch_id: str, payload: dict[str, 
     return {"ok": True, "already_recorded": False}
 
 
+# What a release receipt may hold: no release document, no creator or
+# decider emails, no review address (harness/pi/src/editorial-release.ts).
+RELEASE_RECEIPT_KEYS = frozenset(("release_id", "status", "digest", "refs", "warnings", "created_at", "received_at"))
+
+
+def release(case: Path, release_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Writes receipts/release-<release_id>.json once, under the case lock, for
+    a release staged, or found pending, in the newsroom. It needs a confirmed
+    case reference, not the ingest state, and leaves data/ingestion.json and
+    the sealed ingest unchanged. A receipt already written stands."""
+    _require_newsroom()
+    if not UUID4.match(release_id):
+        raise Refused("the release id must be the service's UUID4")
+    unexpected = sorted(set(payload) - RELEASE_RECEIPT_KEYS)
+    if unexpected:
+        raise Refused(f"a release receipt does not hold {', '.join(unexpected)}")
+    if payload.get("release_id") != release_id:
+        raise Refused("the receipt is for another release")
+    if not isinstance(payload.get("digest"), str) or not SHA256.match(payload["digest"]):
+        raise Refused("the receipt needs the release's digest")
+    if not isinstance(payload.get("refs"), list) or not payload["refs"]:
+        raise Refused("the receipt needs the release's refs")
+    name = f"release-{release_id}.json"
+    with transaction(case) as descriptor:
+        reference = _read_data(case, descriptor, CASE_REFERENCE) or {}
+        if reference.get("confirmed") is not True:
+            raise Refused("this case was never registered with the newsroom")
+        _ensure_receipts_folder(case)
+        with open_case_directory(case, (RECEIPTS,)) as directory:
+            if directory.entry_mode(name) is not None:
+                return {"ok": True, "already_recorded": True, "receipt": f"{RECEIPTS}/{name}"}
+        atomic_write_files(case, {f"{RECEIPTS}/{name}": _json_bytes(payload)})
+    return {"ok": True, "already_recorded": False, "receipt": f"{RECEIPTS}/{name}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -360,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
         if name != "blocked":
             command.add_argument("--batch-id", required=True)
     sub.choices["blocked"].add_argument("--before-begin", action="store_true")
+    released = sub.add_parser("release")
+    released.add_argument("case_dir")
+    released.add_argument("--release-id", required=True)
     args = parser.parse_args(argv)
     case = Path(args.case_dir).resolve()
     try:
@@ -374,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
             result = keep_ids(case, _object(sys.stdin.read(), "the ids"))
         elif args.command == "begin":
             result = begin(case, args.package_sha256, args.batch_id)
+        elif args.command == "release":
+            result = release(case, args.release_id, _object(sys.stdin.read(), "the release receipt"))
         elif args.command == "blocked":
             result = blocked(case, args.package_sha256, _object(sys.stdin.read(), "the rejection"), args.before_begin)
         else:

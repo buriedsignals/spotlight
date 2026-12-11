@@ -496,17 +496,37 @@ export class EditorialClient {
 			// The service refused the batch and stored nothing; the reasons are the answer.
 			return this.sanitize({ rejected: true, errors: result.structuredContent.errors.slice(0, 200).map(String) }) as Record<string, unknown>;
 		}
+		if (result.isError && tool === 'start_publication_review' && isObject(result.structuredContent) && Array.isArray(result.structuredContent.errors)) {
+			// The service refused the release and stored nothing. Its category
+			// (invalid, conflict, access_denied) decides what the caller does next.
+			const { category } = result.structuredContent;
+			return this.sanitize({
+				rejected: true,
+				category: typeof category === 'string' ? category.slice(0, 40) : 'invalid',
+				errors: result.structuredContent.errors.slice(0, 200).map(String),
+			}) as Record<string, unknown>;
+		}
 		if (result.isError) {
 			throw new EditorialToolError(`${tool}: ${this.#said(text || 'the Editorial MCP reported an error').replace(/(?:\bhttps?:)?\/\/\S+/gi, '[address removed]')}`);
 		}
-		// The two answers whose review address the harness opens itself.
-		const carriesReview = tool === 'start_case_review' || tool === 'get_knowledge_batch_info';
+		// The answers whose review address the harness opens itself: a batch's
+		// and a release's.
+		const carriesReview = ['start_case_review', 'get_knowledge_batch_info', 'start_publication_review', 'get_release'].includes(tool);
+		const nonEmpty = (field: unknown) => typeof field === 'string' && field.length > 0;
+		const uuidOf = (field: unknown) => typeof field === 'string' && SAFE_ID.test(field);
+		// A release as start_publication_review and get_release answer it.
+		const release = (value: Record<string, unknown>) =>
+			isObject(value.release_info) && uuidOf(value.release_info.id) && nonEmpty(value.release_info.status) && typeof value.release_info.digest === 'string' && SHA256_HEX.test(value.release_info.digest) &&
+			Array.isArray(value.refs) && value.refs.every((entry) => isObject(entry) && isObject(entry.ref) && typeof entry.is_selected === 'boolean') &&
+			(value.warnings === undefined || Array.isArray(value.warnings));
 		const answer = (value: Record<string, unknown>) => {
-			const nonEmpty = (field: unknown) => typeof field === 'string' && field.length > 0;
-			const uuidOf = (field: unknown) => typeof field === 'string' && SAFE_ID.test(field);
 			const malformed =
 				(tool === 'create_ids' && !(Array.isArray(value.result) && value.result.length > 0 && value.result.every(uuidOf))) ||
 				((tool === 'register_case' || tool === 'get_case_info') && !uuidOf(value.id)) ||
+				(tool === 'get_case_info' && value.release_infos !== undefined && !(Array.isArray(value.release_infos) && value.release_infos.every((info) => isObject(info) && uuidOf(info.id) && nonEmpty(info.status)))) ||
+				(tool === 'get_case_knowledge' && !isObject(value.records)) ||
+				(tool === 'start_publication_review' && value.rejected !== true && !release(value)) ||
+				(tool === 'get_release' && !release(value)) ||
 				(carriesReview && value.rejected !== true && value.review_url !== undefined && !(typeof value.review_url === 'string' && /^https?:$/.test(URL.parse(value.review_url)?.protocol ?? ''))) ||
 				(tool === 'get_knowledge_batch_info' && !(uuidOf(value.id) && nonEmpty(value.status))) ||
 				(tool === 'start_case_review' && value.rejected !== true &&
@@ -563,7 +583,7 @@ function readCaseJson(caseDir: string, path: string): Record<string, unknown> | 
 	return value as Record<string, unknown>;
 }
 
-const now = () => new Date().toISOString();
+export const now = () => new Date().toISOString();
 export const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 // scripts/newsroom-package.py, run with the harness's Python; `input` goes to
@@ -582,7 +602,7 @@ async function packageScript<T>(runPackage: RunPackage, args: string[], input: u
 	}
 }
 
-function recordInCase(runPackage: RunPackage, args: string[], input?: unknown): Promise<Record<string, unknown>> {
+export function recordInCase(runPackage: RunPackage, args: string[], input?: unknown): Promise<Record<string, unknown>> {
 	return packageScript(runPackage, args, input, (stdout) => JSON.parse(stdout) as Record<string, unknown>, 'the case could not record or check this step of the newsroom submission');
 }
 
@@ -600,7 +620,7 @@ const MOST_IDS_PER_CALL = 1000;
 
 // `count` new ids from the service, for a case, a batch or records. The
 // service does not reserve them: the case keeps each one before using it.
-async function createIds(client: EditorialClient, count: number, signal?: AbortSignal): Promise<string[]> {
+export async function createIds(client: EditorialClient, count: number, signal?: AbortSignal): Promise<string[]> {
 	const ids: string[] = [];
 	while (ids.length < count) {
 		const answer = await client.call('create_ids', { count: Math.min(count - ids.length, MOST_IDS_PER_CALL) }, signal);
@@ -619,6 +639,29 @@ async function held(client: EditorialClient, tool: string, args: Record<string, 
 	}
 }
 
+// The case's newsroom reference, checked as registration checks it: complete,
+// issued by this endpoint (`origin`), and kept by this case folder
+// (`caseId`); anything else throws. Undefined when the case holds none.
+// `confirmed` is false until the service answered the registration.
+export function readCaseReference(caseDir: string, caseId: string, origin: string): CaseReference | undefined {
+	const stored = readCaseJson(caseDir, CASE_REFERENCE_FILE);
+	if (!stored) return undefined;
+	const complete = typeof stored.case_ref === 'string' && SAFE_ID.test(stored.case_ref) && typeof stored.client_case_id === 'string' && stored.client_case_id
+		&& typeof stored.editorial_origin === 'string' && URL.parse(stored.editorial_origin)?.origin === stored.editorial_origin;
+	if (!complete) throw new CaseRecordError(`${CASE_REFERENCE_FILE} is not a complete case reference (case_ref, editorial_origin, client_case_id)`);
+	// The reference belongs to the endpoint that issued it: another endpoint
+	// would register the case again and lose it.
+	if (stored.editorial_origin !== origin) {
+		throw new Error(`this case is registered with another newsroom endpoint (${String(stored.editorial_origin)}), so Spotlight stopped; use that endpoint for this case`);
+	}
+	// A case folder copied or restored under another name carries the
+	// other case's reference: refuse rather than review under it.
+	if (stored.client_case_id !== caseId) {
+		throw new Error(`this case folder holds the newsroom reference of another case (${String(stored.client_case_id)}), so Spotlight stopped; start it as a new case instead`);
+	}
+	return { ...(stored as unknown as CaseReference), confirmed: stored.confirmed === true };
+}
+
 // Registers the case once. Every id is the service's: create_ids issues it,
 // the case keeps it before register_case uses it, and a resumed case whose
 // registration was never confirmed asks get_case_info first, because the
@@ -632,23 +675,10 @@ export async function ensureCaseRegistered(
 ): Promise<{ reference: CaseReference; registered: boolean }> {
 	const editorial = config.editorial!;
 	const origin = new URL(editorial.url).origin;
-	const stored = readCaseJson(config.caseDir, CASE_REFERENCE_FILE);
+	const stored = readCaseReference(config.caseDir, config.caseId, origin);
 	let reference: CaseReference;
 	if (stored) {
-		const complete = typeof stored.case_ref === 'string' && SAFE_ID.test(stored.case_ref) && typeof stored.client_case_id === 'string' && stored.client_case_id
-			&& typeof stored.editorial_origin === 'string' && URL.parse(stored.editorial_origin)?.origin === stored.editorial_origin;
-		if (!complete) throw new CaseRecordError(`${CASE_REFERENCE_FILE} is not a complete case reference (case_ref, editorial_origin, client_case_id)`);
-		// The reference belongs to the endpoint that issued it: another endpoint
-		// would register the case again and lose it.
-		if (stored.editorial_origin !== origin) {
-			throw new Error(`this case is registered with another newsroom endpoint (${String(stored.editorial_origin)}), so it was not started; start it with that endpoint`);
-		}
-		// A case folder copied or restored under another name carries the
-		// other case's reference: refuse rather than review under it.
-		if (stored.client_case_id !== config.caseId) {
-			throw new Error(`this case folder holds the newsroom reference of another case (${String(stored.client_case_id)}), so it was not started; start it as a new case instead`);
-		}
-		reference = { ...(stored as unknown as CaseReference), confirmed: stored.confirmed === true };
+		reference = stored;
 		if (reference.confirmed) return { reference, registered: false };
 	} else {
 		const [caseRef] = await createIds(client, 1, signal);
