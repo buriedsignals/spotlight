@@ -159,11 +159,36 @@ class NewsroomPackage(GATES.CaseFixture):
         write = ("release", str(case), "--release-id", release_id)
         reference = {"case_ref": "00000000-0000-4000-8000-00000000c0de", "title": "Case", "editorial_origin": "https://newsroom.example",
                      "client_case_id": case.name}
-        # Never registered, or registered but never confirmed: nothing to record.
+        check = ("release-check", str(case))
+        # Never registered, or registered but never confirmed: nothing to record, and the check says so first.
         self.assertIn("never registered", self.run_with(*write, payload=receipt, expect=2).stderr)
+        self.assertIn("never registered", self.run_seam(*check, expect=2).stderr)
         self.run_with("register", str(case), payload={**reference, "confirmed": False})
         self.assertIn("never registered", self.run_with(*write, payload=receipt, expect=2).stderr)
+        self.assertIn("never registered", self.run_seam(*check, expect=2).stderr)
         self.run_with("register", str(case), payload={**reference, "confirmed": True})
+        # The check writes nothing, and refuses a receipts entry the receipt could not go into.
+        before_check = sorted(path.relative_to(case) for path in case.rglob("*"))
+        self.assertEqual(json.loads(self.run_seam(*check).stdout), {"ok": True})
+        self.assertEqual(sorted(path.relative_to(case) for path in case.rglob("*")), before_check)
+        (case / "receipts").write_text("", encoding="utf-8")
+        self.assertIn("receipts in the case is not a folder", self.run_seam(*check, expect=2).stderr)
+        (case / "receipts").unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            # A receipts folder that cannot be opened, or none and a case folder it cannot be made in.
+            (case / "receipts").mkdir(mode=0o000)
+            try:
+                self.assertIn("receipts in the case cannot be opened", self.run_seam(*check, expect=2).stderr)
+                (case / "receipts").chmod(0o500)
+                self.assertIn("receipts in the case cannot be written", self.run_seam(*check, expect=2).stderr)
+            finally:
+                (case / "receipts").rmdir()
+            mode = case.stat().st_mode & 0o777
+            case.chmod(0o500)
+            try:
+                self.assertIn("cannot hold a receipts folder", self.run_seam(*check, expect=2).stderr)
+            finally:
+                case.chmod(mode)
         # The release document, people's emails or any other field are refused, and so is another release's receipt.
         for extra, reason in (({"document": {}}, "does not hold document"), ({"created_by": "j@newsroom.example"}, "does not hold created_by"),
                               ({"review_url": "https://newsroom.example/r"}, "does not hold review_url"),
@@ -182,8 +207,10 @@ class NewsroomPackage(GATES.CaseFixture):
         # Only the receipt was added: no ingest marker, no submission state.
         self.assertEqual(sorted(path.relative_to(case) for path in case.rglob("*")),
                          sorted([*before, Path("receipts"), Path("receipts") / path.name]))
+        self.assertEqual(json.loads(self.run_seam(*check).stdout), {"ok": True})
         self.config.write_text(json.dumps({"knowledge_destination": {"mode": "solo"}}), encoding="utf-8")
         self.assertIn("not in newsroom mode", self.run_with(*write, payload=receipt, expect=2).stderr)
+        self.assertIn("not in newsroom mode", self.run_seam(*check, expect=2).stderr)
 
     def test_the_release_step_shows_only_on_a_newsroom_case_whose_batch_was_submitted(self) -> None:
         case = self.submitted("released")

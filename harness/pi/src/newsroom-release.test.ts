@@ -8,7 +8,7 @@
 // and no secret or review address anywhere but the opener.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -16,6 +16,9 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { storeAccount } from './editorial-auth.ts';
+import { CaseRecordError } from './editorial.ts';
+import { Usage } from './newsroom-command.ts';
+import { checkCaseCanRecord } from './newsroom-release.ts';
 import { CHECKOUT_ROOT } from './roles.ts';
 import { FAKE_CLIENT_ID, fakeClaim, fakeEvent, fakeMembership, fakeStoryArc, ref, startFakeEditorial } from './test-support/fake-editorial.ts';
 import type { FakeEditorial } from './test-support/fake-editorial.ts';
@@ -193,6 +196,30 @@ test('exit 2 on a wrong argument, before anything is sent; exit 5 when the servi
 	assert.equal(failed.code, 5, failed.stderr);
 });
 
+test('exit 2, with nothing sent, when the case could not record a release: an install not in newsroom mode, a receipts entry that is not a folder; --list, which records nothing, still runs', async (t) => {
+	const newsroom = await newsroomWith(t);
+	const solo = await prepared(t, newsroom);
+	writeFileSync(solo.env.SPOTLIGHT_CONFIG, JSON.stringify({ knowledge_destination: { mode: 'solo' } }));
+	const blocked = await prepared(t, newsroom);
+	writeFileSync(join(blocked.caseDir, 'receipts'), '');
+	for (const [at, args, reason] of [
+		[solo, ['--all'], /not in newsroom mode/],
+		[blocked, ['--select', C1], /receipts in the case is not a folder/],
+	] as const) {
+		const result = await run([at.caseDir, ...args], at.env);
+		assert.equal(result.code, 2, result.stderr);
+		assert.match(result.stderr, /^newsroom-release: this case cannot record a release, so nothing was sent: /);
+		assert.match(result.stderr, reason);
+		assert.equal(result.stdout, '');
+	}
+	assert.deepEqual(newsroom.requests, []);
+	assert.equal(newsroom.releases.size, 0);
+	assert.deepEqual([...solo.opened(), ...blocked.opened()], []);
+	const listed = await run([blocked.caseDir, '--list'], blocked.env);
+	assert.equal(listed.code, 0, listed.stderr);
+	assert.equal(newsroom.releases.size, 0);
+});
+
 test('a review page that cannot be opened leaves the release pending (exit 0) with a notice pointing to the newsroom\'s home page', async (t) => {
 	const newsroom = await newsroomWith(t);
 	const at = await prepared(t, newsroom);
@@ -202,6 +229,23 @@ test('a review page that cannot be opened leaves the release pending (exit 0) wi
 	assert.deepEqual([outcome.state, outcome.review_opened], ['staged', false]);
 	assert.match(String(outcome.notice), new RegExp(`home page, ${new URL(newsroom.url).origin}/,`));
 	await assertNoSecret(newsroom, at, result);
+});
+
+test('the case check: a refusal by the package script is a usage error (exit 2) with its reason, capped; a check that did not run to an answer stops the case (exit 5)', async () => {
+	const answering = (code: number, stderr: string) => async () => ({ code, stdout: '', stderr });
+	await checkCaseCanRecord(answering(0, ''), '/case');
+	const long = 'x'.repeat(2000);
+	await assert.rejects(checkCaseCanRecord(answering(2, `newsroom-package: refused: ${long}\n`), '/case'), (error: Error) =>
+		error instanceof Usage && error.message === `this case cannot record a release, so nothing was sent: ${'x'.repeat(500)}`);
+	for (const runPackage of [
+		answering(2, 'usage: newsroom-package.py ...\nnewsroom-package.py: error: unrecognized arguments'),
+		answering(1, 'Traceback (most recent call last):\n  ...\nKeyError: refused'),
+		answering(127, 'spotlight-python: refused: this install has no usable Python'),
+		async () => { throw new Error('spawn ENOENT'); },
+	]) {
+		await assert.rejects(checkCaseCanRecord(runPackage, '/case'), (error: Error) =>
+			error instanceof CaseRecordError && /^the case could not check that it can record a release: /.test(error.message));
+	}
 });
 
 test('newsroom-release.ts runs on Node built-ins and local files alone, through everything it imports', () => {

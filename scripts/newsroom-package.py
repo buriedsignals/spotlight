@@ -8,6 +8,7 @@
   python3 scripts/newsroom-package.py pending {CASE_DIR}
   python3 scripts/newsroom-package.py blocked {CASE_DIR} --package-sha256 SHA [--before-begin]  < errors JSON
   python3 scripts/newsroom-package.py complete {CASE_DIR} --package-sha256 SHA --batch-id ID  < receipts JSON
+  python3 scripts/newsroom-package.py release-check {CASE_DIR}
   python3 scripts/newsroom-package.py release {CASE_DIR} --release-id ID  < release receipt JSON
 
 Newsroom edition only (``knowledge_destination.mode`` is ``newsroom``), for an
@@ -45,6 +46,8 @@ it.
 ``release`` writes receipts/release-<id>.json once for a release staged for
 the newsroom's Publication Review (harness/pi/src/newsroom-release.ts). The
 release state is the newsroom's; nothing reads the receipt back.
+``release-check`` refuses, before anything is sent, what would make
+``release`` refuse as far as that can be known without writing.
 
 Exit codes: 0 = done; 2 = refused (the reason is on stderr).
 """
@@ -54,7 +57,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -356,6 +361,38 @@ def complete(case: Path, package_sha256: str, batch_id: str, payload: dict[str, 
 RELEASE_RECEIPT_KEYS = frozenset(("release_id", "status", "digest", "refs", "warnings", "created_at", "received_at"))
 
 
+def release_check(case: Path) -> dict[str, Any]:
+    """Refuses what would make ``release`` refuse whatever the newsroom
+    answers, as far as it can be known without writing: an install not in
+    newsroom mode, a case without a confirmed reference, a receipts entry
+    that is not a folder or cannot be opened or written, and, with no
+    receipts folder yet, a case folder it cannot be made in. It writes no case file (on
+    Windows the case lock file, which registration already made).
+    newsroom-release.ts runs it before it sends anything, so a release is
+    not staged that this case cannot record."""
+    _require_newsroom()
+    with transaction(case) as descriptor:
+        reference = _read_data(case, descriptor, CASE_REFERENCE) or {}
+        if reference.get("confirmed") is not True:
+            raise Refused("this case was never registered with the newsroom")
+    with open_case_directory(case, ()) as directory:
+        mode = directory.entry_mode(RECEIPTS)
+    if mode is None:
+        if not os.access(case, os.W_OK | os.X_OK):
+            raise Refused(f"the case folder cannot hold a {RECEIPTS} folder")
+    elif not stat.S_ISDIR(mode):
+        raise Refused(f"{RECEIPTS} in the case is not a folder")
+    else:
+        try:
+            with open_case_directory(case, (RECEIPTS,)):
+                pass
+        except (OrchestrationError, OSError) as exc:
+            raise Refused(f"{RECEIPTS} in the case cannot be opened: {exc}") from exc
+        if not os.access(case / RECEIPTS, os.W_OK | os.X_OK):
+            raise Refused(f"{RECEIPTS} in the case cannot be written")
+    return {"ok": True}
+
+
 def release(case: Path, release_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Writes receipts/release-<release_id>.json once, under the case lock, for
     a release staged, or found pending, in the newsroom. It needs a confirmed
@@ -389,7 +426,7 @@ def release(case: Path, release_id: str, payload: dict[str, Any]) -> dict[str, A
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("register", "pending", "ids", "request"):
+    for name in ("register", "pending", "ids", "request", "release-check"):
         sub.add_parser(name).add_argument("case_dir")
     for flag in ("--case-id", "--batch-id", "--out"):
         sub.choices["request"].add_argument(flag, required=True)
@@ -417,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
             result = keep_ids(case, _object(sys.stdin.read(), "the ids"))
         elif args.command == "begin":
             result = begin(case, args.package_sha256, args.batch_id)
+        elif args.command == "release-check":
+            result = release_check(case)
         elif args.command == "release":
             result = release(case, args.release_id, _object(sys.stdin.read(), "the release receipt"))
         elif args.command == "blocked":

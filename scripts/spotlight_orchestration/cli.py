@@ -181,7 +181,8 @@ NEWSROOM_RELEASE = (
     "the member the reasons and any `notice`, and stop. Exit 4: the sign-in did not happen; give the member the "
     "message and stop. Exit 5: the newsroom's service could not be used; give the member the message, which "
     "says what to change (in a sandboxed shell, the newsroom's host must be allowed on the network), and stop. "
-    "Exit 2: a setting or an argument is wrong; give the member the message and stop."
+    "Exit 2: a setting or an argument is wrong, or the case cannot record a release; give the member the "
+    "message and stop."
 )
 
 

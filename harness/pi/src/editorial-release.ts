@@ -30,6 +30,10 @@ export const SNAPSHOT_RULE =
 // The service lists the tools it has built (tools/list); this module calls no other.
 const RELEASE_UNSUPPORTED = (tool: string) =>
 	`the newsroom does not offer publication review yet (it lists no ${tool} tool), so nothing was staged. Run this again once the newsroom supports it`;
+const OTHER_RELEASE_PENDING = (opened: boolean) =>
+	`another release of this case is pending review, with other records than requested, so nothing was staged. ${
+		opened ? 'Its review page was opened' : 'Its review page was not opened (see the notice)'
+	}: an editor approves or rejects it there. Once it is decided, run this again.`;
 const NOTHING_ADMITTED =
 	'nothing of this case is admitted in the newsroom yet. The journalist approves the submitted batch on the newsroom\'s review page first; then run this again.';
 
@@ -358,15 +362,14 @@ async function reopen(deps: ReleaseDeps, state: CaseState, pendingId: string, re
 	const onlyInPending = [...pendingIds].filter((id) => !requested.has(id)).sort();
 	const onlyInRequest = [...requested].filter((id) => !pendingIds.has(id)).sort();
 	if (onlyInPending.length === 0 && onlyInRequest.length === 0) return pendingOutcome(deps, state, release, 'already_pending', dropped, approved);
+	const opened = await openPage(deps, release);
 	return {
 		state: 'other_release_pending',
 		release_id: release.id,
 		only_in_pending: onlyInPending,
 		only_in_request: onlyInRequest,
-		reasons: [
-			'another release of this case is pending review, with other records than requested, so nothing was staged. Its review page was opened: an editor approves or rejects it there. Once it is decided, run this again.',
-		],
-		...(await openPage(deps, release)),
+		reasons: [OTHER_RELEASE_PENDING(opened.review_opened)],
+		...opened,
 	};
 }
 
