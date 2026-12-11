@@ -572,6 +572,7 @@ test('newsroom-submit.ts runs on Node built-ins and local files alone, through e
 		'harness/pi/src/editorial-auth.ts',
 		'harness/pi/src/editorial.ts',
 		'harness/pi/src/log.ts',
+		'harness/pi/src/newsroom-command.ts',
 		'harness/pi/src/newsroom-submit.ts',
 		'harness/review/case-bridge.mjs',
 		'harness/review/session.mjs',
