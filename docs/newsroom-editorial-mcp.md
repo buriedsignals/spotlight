@@ -8,9 +8,9 @@ harness expects of that service. The harness side is in `harness/pi`
 (`src/editorial.ts`, `src/tools/editorial.ts`), `scripts/newsroom-package.py`
 and `scripts/newsroom_batch.py`.
 
-Every tool reads or submits. None approves: approval is a signed-in person's
-action on the newsroom's own review page, and that page's approval must
-refuse MCP tokens.
+Every tool reads, submits or stages. None approves: approval of a batch or a
+release is a signed-in person's action on the newsroom's own review page,
+and that page's approval must refuse MCP tokens.
 
 The service's `tools/list` is the authority for the tools it has built and
 for their input schemas. The harness reads it at the start and calls only
@@ -78,6 +78,7 @@ token and are unaffected.
 | `prepare_evidence_upload` | Ingest, before a batch that cites evidence files is sent | The harness |
 | `start_case_review` | Ingest, after the member requested it | The harness |
 | `get_knowledge_batch_info` | Right after a stored batch, and when a submission resumes | The harness |
+| `get_case_knowledge`, `start_publication_review`, `get_release` | Publication review, once the newsroom admitted a batch | `newsroom-release.ts` (see "Publication review") |
 
 Every id is the service's. The harness keeps each id in the case before it
 uses it, so a lost answer never leaves the service holding a case, a batch or
@@ -257,6 +258,53 @@ exits with one of these codes:
 
 The command needs Node 22.19 or later and no `npm install`.
 
+### Publication review
+
+Once the journalist has approved a submitted batch in the newsroom, its
+records are admitted, and the journalist can put chosen records up for the
+newsroom's Publication Review. On a newsroom-mode install, the status of a
+case whose ingest completed with destination `newsroom` carries the step in
+a `newsroom_release` field. The agent runs:
+
+```
+NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list
+NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} (--select ID... | --all)
+```
+
+- `--list` prints the case's current admitted claims, events and story arcs
+  (`get_case_knowledge`), each with one line of text and whether the latest
+  approved release holds it, and the latest release's status.
+- `--select` stages a release of the chosen IDs; `--all` stages every current
+  root the newsroom can keep. The command pins each ID to its current
+  version, so the model never types a version. It refuses what
+  `start_publication_review` would refuse: an unknown ID, a record that is not
+  a claim, event or story arc, or an event without a claim-event membership to
+  a selected claim version (it names the claim to add, or says the event needs
+  a new admitted membership). `--all` drops such events and lists them.
+- One release per case can be pending. A pending release is reopened, never
+  replaced: if it selects the same records the run reports it as
+  `already_pending`, otherwise as `other_release_pending` (exit 3). Its review
+  page opens either way. A `conflict`, or an answer lost on the way, is
+  recovered the same way, from `get_case_info`, with no second attempt.
+- The newsroom stages the release; an editor approves or rejects it on the
+  review page the command opens. Each release is a complete snapshot:
+  approving one replaces the case's public context, so the outcome lists the
+  records of the latest approved release that the new one leaves out.
+- The case records `receipts/release-<release_id>.json` once per release
+  (`scripts/newsroom-package.py release`): the refs, digest, status and
+  warnings, without the release document, people's emails or the review
+  address. It leaves the sealed ingest unchanged.
+
+Settings, sign-in and output are the submit command's. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Listed, or the requested release is pending review (`staged` or `already_pending`). A `notice` is for the member. |
+| 3 | Nothing was staged, or not the requested release: a refusal by the command or the newsroom, nothing admitted yet, a case never submitted, another release pending, or a tool error such as access denied. |
+| 4 | The sign-in did not happen or was refused, as for submit. |
+| 5 | The newsroom's service could not be used, or it does not offer publication review yet. |
+| 2 | A setting or an argument is wrong. Nothing was sent. |
+
 ### Sign-in
 
 The command signs in to the newsroom itself, with standard MCP OAuth
@@ -372,5 +420,7 @@ and the others) are not wired into this runtime.
   wiki. In the newsroom edition that material stays in the case: the batch
   builder leaves it out until the newsroom's service accepts
   `journalist_inputs`. It never goes to a third-party model route.
-- The review of a stored batch, its approval, publication and corrections
-  happen in the newsroom's own service and applications.
+- The review of a stored batch and its approval, the approval of a release,
+  publication and corrections happen in the newsroom's own service and
+  applications. Spotlight submits batches and stages releases for review;
+  the newsroom decides.
