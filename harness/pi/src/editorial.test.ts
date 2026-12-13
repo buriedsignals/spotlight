@@ -25,7 +25,7 @@ const BATCH = '00000000-0000-4000-8000-0000000ba7c4';
 const REVIEW_PAGE = 'https://editorial.newsroom.example/review/rev-1?cap=secret-capability';
 // The service's answer to a stored batch, for the batch the harness sent.
 const stored = (args: Record<string, unknown>, more: Record<string, unknown> = {}) => ({
-	batch: { batch_info: { id: (args.request as { batch_id: string }).batch_id, status: 'submitted' }, records: {} },
+	batch_info: { id: (args.request as { batch_id: string }).batch_id, status: 'submitted' },
 	...more,
 });
 
@@ -143,8 +143,12 @@ test('a successful but malformed tool result stops the newsroom case: ids the se
 		['create_ids', { structuredContent: { result: [BATCH, 42] } }],
 		['register_case', { structuredContent: { name: 'case-a' } }],
 		['get_knowledge_batch_info', { structuredContent: { id: BATCH } }],
+		['start_case_review', { structuredContent: { batch_info: {} } }],
+		['start_case_review', { structuredContent: { batch_info: { id: 42 } } }],
+		['start_case_review', { structuredContent: { batch_info: 'not-an-object', batch: { batch_info: { id: BATCH } } } }],
 		['start_case_review', { structuredContent: { batch: { batch_info: {} } } }],
-		['start_case_review', { structuredContent: { batch: { batch_info: { id: BATCH } }, review_url: 42 } }],
+		['start_case_review', { structuredContent: { batch_info: { id: BATCH }, review_url: 42 } }],
+		['start_case_review', { structuredContent: { batch_info: { id: BATCH }, review_url: 'not-a-url' } }],
 		['start_case_review', { structuredContent: { batch: { batch_info: { id: BATCH } }, review_url: 'not-a-url' } }],
 	] as const) {
 		const fetchImpl: typeof fetch = async (_url, init) => {
@@ -159,6 +163,72 @@ test('a successful but malformed tool result stops the newsroom case: ids the se
 		const error = await client.call(tool, {}).then(() => assert.fail(`${tool} accepted ${shown}`), (caught: Error) => caught);
 		assert.ok(stopsTheNewsroomCase(error), `${shown}: ${String(error)}`);
 	}
+});
+
+test('a stored batch is read from either answer shape: batch_info at the top level, or nested in batch from a service before fieldpress-app #73', async () => {
+	const url = 'https://editorial.newsroom.example/mcp';
+	for (const answer of [
+		{ batch_info: { id: BATCH, status: 'submitted' }, review_url: REVIEW_PAGE },
+		{ batch: { batch_info: { id: BATCH, status: 'submitted' }, records: {} }, review_url: REVIEW_PAGE },
+	]) {
+		const fetchImpl: typeof fetch = async (_url, init) => {
+			const message = JSON.parse(String(init?.body)) as { id?: string; method: string };
+			if (message.id === undefined) return new Response(null, { status: 202 });
+			if (message.method === 'initialize') return Response.json({ jsonrpc: '2.0', id: message.id, result: {} });
+			return Response.json({ jsonrpc: '2.0', id: message.id, result: { structuredContent: answer } });
+		};
+		const client = new EditorialClient({ url, token: 'newsroom-editorial-token-123', origins: [origin(url)], fetchImpl });
+		assert.deepEqual(await client.call('start_case_review', {}), answer);
+	}
+});
+
+test('the service holds a batch id once: an identical resend gets the first answer, other content under the id is a conflict, and a new batch waits while another of the case is under review', async (t) => {
+	const newsroom = await startFakeEditorial({ cases: [CASE] });
+	t.after(() => newsroom.close());
+	const client = new EditorialClient({ url: newsroom.url, token: newsroom.token, origins: [origin(newsroom.url)] });
+	const [first, second] = ((await client.call('create_ids', { count: 2 })).result as string[]);
+	const request = (batch: string, claims: unknown[] = []) => ({ request: { case_id: CASE, batch_id: batch, claims } });
+
+	const stored = await client.call('start_case_review', request(first));
+	assert.deepEqual(await client.call('start_case_review', request(first)), stored, 'an identical resend answers as the first send did');
+	assert.equal((stored.batch_info as { decision_check_summary: { status: string } }).decision_check_summary.status, 'pending', 'the checks run after the answer');
+	assert.deepEqual(await client.call('start_case_review', request(first, [{ id: 'other' }])), {
+		rejected: true, category: 'conflict', errors: [`batch_id: batch ${first} was already submitted with different content`],
+	});
+	const waiting = await client.call('start_case_review', request(second));
+	assert.deepEqual([waiting.rejected, waiting.category, waiting.pending_batch_id, waiting.review_url], [true, 'batch_pending_review', first, undefined]);
+
+	newsroom.decideBatch(first, 'rejected');
+	assert.equal(((await client.call('start_case_review', request(second))).batch_info as { id: string }).id, second, 'once the first batch is decided, the next one is stored');
+	assert.deepEqual(newsroom.staged, [first, second]);
+});
+
+test('a refusal keeps its category and the pending batch\'s id only when that is an id', async () => {
+	const url = 'https://editorial.newsroom.example/mcp';
+	for (const [pending, kept] of [[BATCH, BATCH], [REVIEW_PAGE, undefined]] as const) {
+		const refusal = { category: 'batch_pending_review', pending_batch_id: pending, errors: ['case_id: waiting for review'] };
+		const fetchImpl: typeof fetch = async (_url, init) => {
+			const message = JSON.parse(String(init?.body)) as { id?: string; method: string };
+			if (message.id === undefined) return new Response(null, { status: 202 });
+			if (message.method === 'initialize') return Response.json({ jsonrpc: '2.0', id: message.id, result: {} });
+			return Response.json({ jsonrpc: '2.0', id: message.id, result: { isError: true, structuredContent: refusal, content: [] } });
+		};
+		const client = new EditorialClient({ url, token: 'newsroom-editorial-token-123', origins: [origin(url)], fetchImpl });
+		const answer = await client.call('start_case_review', {});
+		assert.deepEqual(answer, { rejected: true, category: 'batch_pending_review', ...(kept ? { pending_batch_id: kept } : {}), errors: ['case_id: waiting for review'] });
+	}
+});
+
+test('a service that cannot be reached is reported with the transport\'s error code', async () => {
+	const server = createServer();
+	await new Promise<void>((listening) => server.listen(0, '127.0.0.1', listening));
+	const { port } = server.address() as AddressInfo;
+	await new Promise((closed) => server.close(closed));
+	const url = `http://127.0.0.1:${port}/mcp`;
+	const client = new EditorialClient({ url, token: 'newsroom-editorial-token-123', origins: [origin(url)] });
+	const error = await client.connect().then(() => assert.fail('a closed port answered'), (caught: Error) => caught);
+	assert.ok(stopsTheNewsroomCase(error), String(error));
+	assert.match(error.message, /could not be reached: .*\(ECONNREFUSED\)$/);
 });
 
 test('when the first caller cancels during a shared session restart, the other callers still get their answers', async (t) => {
@@ -276,6 +346,16 @@ test('Submit sends the approved batch under the service\'s ids, opens the newsro
 	assert.ok(!written.join('\n').includes('review_url'));
 });
 
+test('a service that still nests the stored batch (batch.batch_info, before fieldpress-app #73) gets the batch submitted as before', async (t) => {
+	const { caseDir, runPackage, client, caseRef } = await submittable(t, {
+		start_case_review: (args) => ({ batch: { batch_info: { id: (args.request as { batch_id: string }).batch_id, status: 'submitted' }, records: {} }, review_url: REVIEW_PAGE }),
+	});
+	const opened: string[] = [];
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async (url) => (opened.push(url), true) });
+	assert.equal(outcome.state, 'submitted');
+	assert.deepEqual(opened, [REVIEW_PAGE]);
+});
+
 test('a batch the case cannot prepare stops the newsroom case, and every call names the case validated at the start', async (t) => {
 	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {});
 	const refusing: RunPackage = (args, input) => (args[0] === 'request' ? Promise.resolve({ code: 2, stdout: '', stderr: 'newsroom-package: refused: no approved batch' }) : runPackage(args, input));
@@ -330,7 +410,9 @@ test('a submission cut off before the service stored the batch is sent again und
 
 test('a resumed batch the service refuses as already submitted is taken as stored, not as refused', async (t) => {
 	// The status read fails twice: once after the batch was stored, once when the next start asks whether it was.
+	// (A service from before fieldpress-app #73 refused an identical resend.)
 	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {
+		start_case_review: (args, index) => (index === 0 ? stored(args) : { rejected: [`batch_id: batch ${(args.request as { batch_id: string }).batch_id} was already submitted`] }),
 		get_knowledge_batch_info: (args, index) => (index < 2 ? { isError: true, text: 'status store busy' } : { id: args.batch_id, status: 'submitted' }),
 	});
 	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }), /status store busy/);
@@ -354,6 +436,55 @@ test('the reasons a refused batch comes back with carry no review capability int
 	const recorded = await readFile(join(caseDir, 'data', 'newsroom-submission.json'), 'utf8');
 	assert.match(recorded, /claims\[0\]\.claim_ref: see \[address removed\]/);
 	assert.ok(!recorded.includes('secret-capability'), recorded);
+});
+
+test('a batch refused because another batch of the case awaits review leaves the case at Ingest, in Spotlight\'s words, pointing to the newsroom\'s home page', async (t) => {
+	const OTHER = '00000000-0000-4000-8000-00000000a1b2';
+	const { caseDir, runPackage, client, caseRef, newsroom, newsroomOrigin } = await submittable(t, {
+		start_case_review: () => ({ rejected: [`case_id: knowledge batch ${OTHER} of this case is waiting for review`], category: 'batch_pending_review', pending_batch_id: OTHER }),
+	});
+
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => assert.fail('a refused batch opened a page') });
+
+	assert.equal(outcome.state, 'blocked');
+	const [reason] = (outcome as { errors: string[] }).errors;
+	assert.match(reason, new RegExp(`another batch of this case \\(${OTHER}\\) is still waiting for the editors' review`));
+	assert.ok(reason.includes(`${newsroomOrigin}/,`), reason);
+	assert.equal(newsroom.callsOf('get_knowledge_batch_info').length, 1, 'the service was asked whether it holds the batch before it was called refused');
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+	const recorded = JSON.parse(await readFile(join(caseDir, 'data', 'newsroom-submission.json'), 'utf8')) as { state: string; integrity_failures: Array<{ reason: string }> };
+	assert.deepEqual([recorded.state, recorded.integrity_failures.map((failure) => failure.reason)], ['blocked', [reason]]);
+});
+
+test('a fresh batch the service refuses but, asked, says it holds is submitted, not refused', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {
+		start_case_review: (args) => ({ rejected: [`batch_id: batch ${(args.request as { batch_id: string }).batch_id} was already submitted`], category: 'conflict' }),
+		get_knowledge_batch_info: (args) => ({ id: args.batch_id, status: 'submitted', review_url: FAKE_REVIEW_URL }),
+	});
+	let opened = '';
+
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async (url) => ((opened = url), true) });
+
+	assert.equal(outcome.state, 'submitted');
+	assert.equal(opened, FAKE_REVIEW_URL, 'the page opens from the status read');
+	assert.equal(newsroom.callsOf('start_case_review').length, 1);
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+});
+
+test('a refusal whose status check fails leaves the submission pending; the next start sends the batch again and records the refusal', async (t) => {
+	const { caseDir, runPackage, client, caseRef, newsroom } = await submittable(t, {
+		start_case_review: () => ({ rejected: ['claims[0].proposition: must not be empty'] }),
+		get_knowledge_batch_info: (_args, index) => (index === 0 ? { httpStatus: 503 } : { isError: true, text: 'no such batch' }),
+	});
+	await assert.rejects(submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true }), (caught: Error) => stopsTheNewsroomCase(caught));
+	assert.equal(await pendingSubmission(runPackage, caseDir), true, 'a refusal is not recorded while the service could not say whether it holds the batch');
+
+	const outcome = await submitCase({ client, caseRef, caseDir, runPackage, openReview: async () => true });
+
+	assert.deepEqual(outcome, { state: 'blocked', errors: ['claims[0].proposition: must not be empty'] });
+	assert.equal(await pendingSubmission(runPackage, caseDir), false);
+	const sent = (newsroom.callsOf('start_case_review') as Array<{ request: Record<string, unknown> }>).map((call) => call.request);
+	assert.deepEqual(sent[1], sent[0], 'the next start sends the same batch');
 });
 
 test('a review address outside the newsroom\'s endpoints is not opened, and the member and the receipt are told so', async (t) => {

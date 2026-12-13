@@ -261,7 +261,7 @@ test('newsroom Submit: a batch the newsroom refuses leaves the case at Ingest wi
 		// It echoes the model route's token: no receipt keeps it.
 		handlers: {
 			start_case_review: (args) => ({
-				batch: { batch_info: { id: (args.request as { batch_id: string }).batch_id, status: 'submitted' }, records: {} },
+				batch_info: { id: (args.request as { batch_id: string }).batch_id, status: 'submitted' },
 				review_url: `${stagingOrigin}/review/rev-1`,
 				note: 'route-auth-token-0123456789',
 			}),

@@ -278,7 +278,12 @@ export class EditorialClient {
 	// cancellation stays a cancellation and stops only that call.
 	#unreachable(error: unknown, signal?: AbortSignal): unknown {
 		if (signal?.aborted) return error;
-		return new EditorialUnreachable(`the Editorial MCP could not be reached: ${this.#said((error as Error).message)}`);
+		// `fetch failed` alone does not tell a headers timeout from a socket a
+		// proxy closed: the transport cause's code (UND_ERR_HEADERS_TIMEOUT,
+		// ECONNRESET, ...) does.
+		const code = (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+		const cause = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? ` (${code})` : '';
+		return new EditorialUnreachable(`the Editorial MCP could not be reached: ${this.#said((error as Error).message)}${cause}`);
 	}
 
 	#renew(refused: string, challenge: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
@@ -493,8 +498,16 @@ export class EditorialClient {
 		// Error text reaches the model: no address in it, since one may be a
 		// review page's capability.
 		if (result.isError && tool === 'start_case_review' && isObject(result.structuredContent) && Array.isArray(result.structuredContent.errors)) {
-			// The service refused the batch and stored nothing; the reasons are the answer.
-			return this.sanitize({ rejected: true, errors: result.structuredContent.errors.slice(0, 200).map(String) }) as Record<string, unknown>;
+			// The service refused the batch and stored nothing; the reasons are the
+			// answer. batch_pending_review: another batch of the case, named by
+			// pending_batch_id, is waiting for the editors' review.
+			const { category, pending_batch_id: pendingBatchId } = result.structuredContent;
+			return this.sanitize({
+				rejected: true,
+				...(typeof category === 'string' ? { category: category.slice(0, 40) } : {}),
+				...(typeof pendingBatchId === 'string' && SAFE_ID.test(pendingBatchId) ? { pending_batch_id: pendingBatchId } : {}),
+				errors: result.structuredContent.errors.slice(0, 200).map(String),
+			}) as Record<string, unknown>;
 		}
 		if (result.isError && tool === 'start_publication_review' && isObject(result.structuredContent) && Array.isArray(result.structuredContent.errors)) {
 			// The service refused the release and stored nothing. Its category
@@ -529,8 +542,12 @@ export class EditorialClient {
 				(tool === 'get_release' && !release(value)) ||
 				(carriesReview && value.rejected !== true && value.review_url !== undefined && !(typeof value.review_url === 'string' && /^https?:$/.test(URL.parse(value.review_url)?.protocol ?? ''))) ||
 				(tool === 'get_knowledge_batch_info' && !(uuidOf(value.id) && nonEmpty(value.status))) ||
+				// The stored batch's id: batch_info at the top level, or, from a
+				// service before fieldpress-app #73 flattened the answer,
+				// batch.batch_info. Drop the fallback once every newsroom's
+				// service answers flat.
 				(tool === 'start_case_review' && value.rejected !== true &&
-					!(isObject(value.batch) && isObject(value.batch.batch_info) && uuidOf(value.batch.batch_info.id))) ||
+					!(value.batch_info !== undefined ? isObject(value.batch_info) && uuidOf(value.batch_info.id) : isObject(value.batch) && isObject(value.batch.batch_info) && uuidOf(value.batch.batch_info.id))) ||
 				// Knowledge answers: the top-level shapes of schemas/editorial-mcp.
 				(tool === 'search_knowledge' && !(Array.isArray(value.records) && value.records.every(isObject))) ||
 				(tool === 'get_record' && !isObject(value.record)) ||
@@ -943,9 +960,20 @@ const REVIEW_ADDRESS_LOST =
 const REVIEW_PAGE_NOT_OPENED = (home: string) =>
 	`the case was submitted, but the review page could not be opened in a browser from here. Open the newsroom's home page, ${home}, and open this case's review from the case list there.`;
 
+// The service holds one batch per case for review at a time.
+const BATCH_PENDING_REVIEW = (pending: string | undefined, home: string) =>
+	`the newsroom did not take this batch: another batch of this case${pending ? ` (${pending})` : ''} is still waiting for the editors' review. Submit again once that review is finished; the newsroom's home page, ${home}, lists the case's review.`;
+
 // A submission a crash left between its recorded intent and its outcome.
 export async function pendingSubmission(runPackage: RunPackage, caseDir: string): Promise<boolean> {
 	return (await recordInCase(runPackage, ['pending', caseDir])).pending === true;
+}
+
+// The batch id of a submission the case already completed, if any: its
+// ingest is then complete and a rerun sends nothing.
+export async function submittedBatch(runPackage: RunPackage, caseDir: string): Promise<string | undefined> {
+	const answer = await recordInCase(runPackage, ['pending', caseDir]);
+	return answer.submitted === true && typeof answer.batch_id === 'string' ? answer.batch_id : undefined;
 }
 
 // Sends the approved batch with start_case_review (scripts/newsroom-package.py
@@ -995,11 +1023,18 @@ export async function submitCase(deps: SubmitDeps): Promise<SubmitOutcome> {
 	let stored = resumed ? await info() : undefined;
 	let answer = stored ? undefined : await client.call('start_case_review', { request: build.request }, signal);
 	if (answer?.rejected === true) {
-		// A resumed batch id the service refuses may be one it already stored
-		// while its status could not be read: ask again before calling it refused.
-		stored = resumed ? await info() : undefined;
+		// A refused batch id may be one the service already stored: a resumed
+		// one whose status could not be read, from a service that refuses an
+		// identical resend (before fieldpress-app #73). A fresh one is asked
+		// about too, as a check: a refusal is recorded only when the status
+		// read does not find the batch (any tool error counts as not found).
+		stored = await info();
 		if (!stored) {
-			const errors = answer.errors as string[];
+			// Spotlight's own words, so the member is pointed to the newsroom's
+			// home page rather than to an address in the service's text.
+			const errors = answer.category === 'batch_pending_review'
+				? [BATCH_PENDING_REVIEW(typeof answer.pending_batch_id === 'string' ? answer.pending_batch_id : undefined, `${client.origin}/`)]
+				: (answer.errors as string[]);
 			await recordInCase(runPackage, ['blocked', caseDir, '--package-sha256', key], { errors });
 			return { state: 'blocked', errors };
 		}
