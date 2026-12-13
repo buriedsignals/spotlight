@@ -189,6 +189,16 @@ test('1–2. the first run prints the sign-in address before it waits, one brows
 	assert.ok(kept && newsroom.oauth!.accepts(kept), 'the sign-in is kept for later runs');
 	await assertNoSecret(newsroom, first, sent);
 
+	// A rerun on the submitted case signs in to nothing and sends nothing.
+	const calls = newsroom.calls.length;
+	const again = await start(first.caseDir, first.env).done;
+	assert.equal(again.code, 0, again.stderr);
+	assert.deepEqual(JSON.parse(again.stdout), { state: 'already_submitted', batch_id: outcome.batch_id });
+	assert.match(again.stderr, /already submitted \(batch \S+\); nothing was sent/);
+	assert.ok(!again.stderr.includes(SIGN_IN_URL_PREFIX), again.stderr);
+	assert.equal(newsroom.calls.length, calls);
+	assert.deepEqual(first.opened(), [address, newsroom.reviewUrl]);
+
 	// A later run, on another case, within the refresh lifetime.
 	const second = await prepared(t, newsroom, first);
 	const later = await start(second.caseDir, second.env).done;
@@ -502,7 +512,8 @@ test('the command stops (exit 2) on a missing or invalid setting before anything
 	const newsroom = await startFakeEditorial();
 	t.after(() => newsroom.close());
 	const space = await workspace(t);
-	const caseDir = join(space.casesRoot, 'case-a');
+	// A real case: the command reads its submission state before signing in.
+	const caseDir = await caseAtIngest(space, ['--proposal']);
 	const env = { ...newsroomEnv(space, [], newsroom), SPOTLIGHT_EDITORIAL_MCP_CLIENT_ID: FAKE_CLIENT_ID };
 	const run = (changes: Record<string, string>, entry = COMMAND) => start(caseDir, { ...env, ...changes }, entry).done;
 

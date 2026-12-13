@@ -43,6 +43,9 @@ files first): it needs no intent and refuses while one is pending.
 the completed ingest marker (destination ``newsroom``); the phase then seals
 it.
 
+``pending`` answers the intent a crash left, or, once ``complete`` ran,
+that the batch was already submitted, so a rerun sends nothing.
+
 ``release`` writes receipts/release-<id>.json once for a release staged for
 the newsroom's Publication Review (harness/pi/src/newsroom-release.ts). The
 release state is the newsroom's; nothing reads the receipt back.
@@ -266,9 +269,22 @@ def begin(case: Path, package_sha256: str, batch_id: str) -> dict[str, Any]:
 
 
 def pending(case: Path) -> dict[str, Any]:
-    """The pending submission intent, if a crash left one."""
+    """The pending submission intent, if a crash left one; otherwise whether
+    the case's batch was already submitted (``submitted``, with its batch
+    id), which completed the case's ingest, so nothing more is sent for it."""
     with transaction(case) as descriptor:
         current = _read_data(case, descriptor, SUBMISSION) or {}
+        if current.get("state") == "submitted":
+            # Submitted only while the resolver still counts the ingest as
+            # completed: a case changed since is asked to request ingestion again.
+            marker = load_ingestion_marker(case, descriptor)
+            ingest = status_for(case, load_state(case, descriptor), descriptor).get("ingest") or {}
+            batch_id = current.get("batch_id")
+            done = (ingest.get("state") == "completed" and marker.get("status") == "completed"
+                    and marker.get("destination") == "newsroom"
+                    and marker.get("package_sha256") == current.get("package_sha256")
+                    and isinstance(batch_id, str) and SAFE_ID.match(batch_id))
+            return {"pending": False, "submitted": True, "batch_id": batch_id} if done else {"pending": False}
     if current.get("state") != "pending":
         return {"pending": False}
     key = current.get("idempotency_key")

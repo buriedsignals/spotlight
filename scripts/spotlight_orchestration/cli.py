@@ -145,7 +145,7 @@ NEWSROOM_INGEST = (
     "only if no sign-in page appeared. "
     "If you cannot run commands in the background and no browser opens, ask the member to run the "
     "same command in their own terminal. Exit 0: submitted; if the outcome has a `notice`, give it "
-    "to the member. Exit 3: the batch was not accepted: the newsroom refused it, or an evidence file it cites "
+    "to the member. An outcome `already_submitted` means an earlier run submitted the batch and nothing was sent; resolve the case again. Exit 3: the batch was not accepted: the newsroom refused it, or an evidence file it cites "
     "must be fixed first; give the member the reasons, which name each file, "
     "and stop; the case stays at Ingest. Exit 4: the sign-in did not happen; "
     "give the member the message and stop. Exit 5: the newsroom's service could not be used; "

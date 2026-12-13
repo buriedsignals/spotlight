@@ -139,17 +139,43 @@ In: `{request}`, the batch as the service's own input.
 Out, one of:
 
 - An error result (`isError: true`) whose structured content is
-  `{errors: [...]}`: the service refused the batch and stored nothing. The
-  case stays at Ingest; the harness records the reasons in
-  `data/newsroom-submission.json`, tells the member and shows them on the
-  ingest page.
-- `{batch, review_url?, ...}`: the batch is stored. `review_url` is the
+  `{category, errors: [...]}`: the service refused the batch and stored
+  nothing. Before calling it refused, the harness asks
+  `get_knowledge_batch_info` whether the service holds the batch after all
+  (see the retries below). If not, the case stays at Ingest; the harness
+  records the reasons in `data/newsroom-submission.json`, tells the member
+  and shows them on the ingest page.
+  - The category `batch_pending_review`, with `pending_batch_id`: another
+    batch of the case is waiting for the editors' review, and the service
+    holds one per case at a time. The harness records its own reason in
+    place of the service's: it names that batch, says to submit again once
+    its review is finished, and points to the newsroom's home page, which
+    lists the case's review. The refusal carries no review address.
+- `{batch_info, review_url?, ...}`: the batch is stored, with its id in
+  `batch_info.id`. An older service nests it as `batch.batch_info.id`; the
+  harness accepts that too until every newsroom's service answers flat. `review_url` is the
   member's: the harness opens it in the member's browser (only on one of the
   newsroom's endpoints) and never returns it to a model or keeps it in the
   case.
 
-The service runs its decision checks on the stored batch and shows their
-flags on the review page. The harness calls nothing for them.
+The service stores the batch and answers at once, without its records. It
+runs its decision checks afterwards, in the background, so the review page
+may open while they run. Their progress is in
+`batch_info.decision_check_summary` (`status`: `pending`, `running`,
+`completed` or `failed`, with `completed_count` of `check_count`), and their
+flags and any check that cannot complete show on the review page, where the
+batch can be approved only once they are `completed`. The harness keeps the
+summary in the receipt, does not wait for the checks, does not poll and
+calls nothing for them.
+
+**Retries.** Resending the identical request under the same `batch_id`
+returns the first answer, at any stage; the same `batch_id` with different
+content is refused with the category `conflict`. A resumed submission whose
+batch the service holds after all is therefore answered as stored. A service
+from before this change refused that resend instead, so the harness asks
+`get_knowledge_batch_info` before recording any refusal: a refusal is
+recorded only when that status read does not find the batch (a tool error
+counts as not found).
 
 **Crash safety.** The service stores a `batch_id` at most once. Before
 calling `start_case_review` the harness records the intent (`state:
@@ -209,8 +235,11 @@ a path outside the evidence folders, a file that changes during the run.
 ### `get_knowledge_batch_info`
 
 In: `{batch_id}`. Out: the batch's `id` and `status`, one of `submitted`,
-`reviewed`, `admitted`, `rejected`, and its `review_url`; a tool error when the service
-holds no such batch. A start that recovers a batch the service already
+`admitted`, `rejected`, and its `review_url`; a tool error when the service
+holds no such batch. The answer also carries `request_hash` (the service's
+own hash of the request, not the harness's `package_sha256`) and
+`decision_check_summary`; the harness keeps both in the receipt and reads
+neither. A start that recovers a batch the service already
 held opens the review page from this `review_url`, under the same rules as
 the submit answer's.
 
@@ -250,7 +279,7 @@ exits with one of these codes:
 
 | Code | Meaning |
 |---|---|
-| 0 | Submitted. A `notice` in the outcome is for the member. |
+| 0 | Submitted. A `notice` in the outcome is for the member. A rerun on a case whose batch was already submitted exits 0 with the state `already_submitted` and the batch id, signs in to nothing and sends nothing. |
 | 3 | The batch was not accepted: the newsroom refused it, or an evidence file it cites must be fixed first. The reasons are in the outcome and on the ingest page. |
 | 4 | The sign-in did not happen: denied, not completed in time, or no port free; or the newsroom refused the signed-in account (HTTP 403); or the sign-in was lost a second time in one run. |
 | 5 | The newsroom's service could not be used, or its sign-in is not set up as Spotlight expects. |

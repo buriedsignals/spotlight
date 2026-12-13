@@ -92,6 +92,8 @@ class NewsroomPackage(GATES.CaseFixture):
         self.assertEqual(status["ingest"], {"state": "completed", "resume_at": "seal"})
         # Recording the same outcome again changes nothing.
         self.assertTrue(json.loads(self.run_with(*complete, payload=receipts).stdout)["already_recorded"])
+        # A rerun learns that the batch was submitted, and sends nothing.
+        self.assertEqual(json.loads(self.run_seam("pending", str(case)).stdout), {"pending": False, "submitted": True, "batch_id": batch})
 
     def test_an_evidence_file_refused_before_any_intent_is_recorded_as_blocked_and_leaves_the_case_open(self) -> None:
         case = self.build("evidence", "ingest", "--clean", "--activated", "--proposal")
@@ -130,6 +132,7 @@ class NewsroomPackage(GATES.CaseFixture):
         # background, passes the sign-in address on, and never handles a token.
         self.assertIn("in the background", note)
         self.assertIn("`SPOTLIGHT_SIGN_IN_URL: `", note)
+        self.assertIn("`already_submitted`", note)
         for code in ("Exit 0:", "Exit 2:", "Exit 3:", "Exit 4:", "Exit 5:"):
             self.assertIn(code, note)
         self.assertNotIn("token", note.lower())
@@ -149,6 +152,25 @@ class NewsroomPackage(GATES.CaseFixture):
         self.run_with("complete", str(case), "--package-sha256", key, "--batch-id", batch,
                       payload={"receipts": {f"submission-{batch}.json": {"tool": "start_case_review"}}, "review_state": "submitted"})
         return case
+
+    def test_a_rerun_learns_the_batch_was_submitted_only_while_the_case_still_counts_its_ingest_completed(self) -> None:
+        case = self.submitted("rerun")
+        submitted = {"pending": False, "submitted": True, "batch_id": "00000000-0000-4000-8000-0000000ba7c4"}
+        pending = lambda: json.loads(self.run_seam("pending", str(case)).stdout)
+        self.assertEqual(pending(), submitted)
+        self.run_seam("decide-ingest", "completed", str(case), script=ROOT / "scripts" / "spotlight-orchestration.py")
+        self.assertEqual(pending(), submitted, "a sealed case too")
+        path = case / "data" / "ingestion.json"
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        for change in ({"package_sha256": "b" * 64}, {"destination": "solo"}, {"status": "requested"}):
+            path.write_text(json.dumps({**marker, **change}), encoding="utf-8")
+            self.assertEqual(pending(), {"pending": False}, change)
+        path.write_text(json.dumps(marker), encoding="utf-8")
+        self.assertEqual(pending(), submitted)
+        # The approved case changed since: the resolver takes the ingest back, so a rerun is not told it is done.
+        findings = case / "data" / "findings.json"
+        findings.write_text(json.dumps({**json.loads(findings.read_text(encoding="utf-8")), "changed": True}), encoding="utf-8")
+        self.assertEqual(pending(), {"pending": False})
 
     def test_a_release_receipt_is_written_once_for_a_registered_case_and_holds_only_what_it_may(self) -> None:
         case = self.build("release", "ingest", "--clean", "--activated")

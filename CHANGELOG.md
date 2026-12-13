@@ -4,6 +4,38 @@ All notable changes to Spotlight. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed — The newsroom submit follows the newsroom's asynchronous review
+
+- The newsroom's service now stores a batch and answers at once, and runs
+  its decision checks in the background (fieldpress-app #73). The review page
+  may open while they run; the harness does not wait for them.
+- The service holds one batch per case for review at a time. A batch
+  submitted while another of the case awaits review is refused
+  (`batch_pending_review`); the case stays at Ingest and the member is told
+  to submit again once that review is finished, with the newsroom's home
+  page, which lists the case's review.
+- After any refusal the harness asks the service whether it holds the batch
+  before recording it as refused, for a fresh submission as well as a resumed
+  one. A refusal is recorded only when that status read does not find the
+  batch.
+- A newsroom service that cannot be reached is reported with the network
+  error's code (for example `ECONNREFUSED` or `UND_ERR_HEADERS_TIMEOUT`).
+- `newsroom-submit.ts` run again on a case whose batch was already
+  submitted exits 0 with the state `already_submitted` and the batch id,
+  without signing in or sending anything. It used to exit 5 and say that
+  ingestion had not been requested.
+
+### Changed — The newsroom submit reads the flattened `start_case_review` answer
+
+- The newsroom's `start_case_review` now answers with the stored batch's
+  `batch_info` at the top level instead of inside `batch` (fieldpress-app
+  #73). The harness accepts both shapes, so it keeps working with a newsroom
+  service from before the change; the fallback goes once every newsroom's
+  service answers flat. Install this before the newsroom's service changes:
+  an older harness refuses the flat answer, so every submission stops once
+  with the batch stored and the submission pending, and the next start
+  completes it.
+
 ### Added — A newsroom submit uploads the batch's evidence files
 
 - Before a batch is sent with `start_case_review`, the newsroom submit

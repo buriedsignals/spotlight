@@ -3,8 +3,11 @@
 // tool shapes of docs/newsroom-editorial-mcp.md. It records every tool call
 // and the Authorization header it came with. Each tool's answer is the test's
 // handler, or the default below. Like the contract's server, it issues every
-// id (create_ids), refuses a case id or a batch id it already holds, lists its
-// tools (tools/list), and answers 404 on a session it ended. It keeps the
+// id (create_ids), refuses a case id it already holds, answers an identical
+// resend of a stored batch as it answered the first send and refuses the same
+// batch id with other content, holds one batch per case for review at a time
+// (decided by the test, `decideBatch`, as an editor would), lists its tools
+// (tools/list), and answers 404 on a session it ended. It keeps the
 // evidence files uploaded to each case (PUT <url>/cases/{case}/evidence-files/{sha256})
 // and reports them through prepare_evidence_upload. For publication review it
 // holds each case's admitted records (`admit`) and its releases: one pending
@@ -26,9 +29,9 @@ import type { AddressInfo } from 'node:net';
 
 // `httpStatus`: answer the call with that HTTP status; `unstructured`: a text
 // result with no structuredContent; `rejected`: the service refused the batch
-// (an error result whose structured content lists the reasons, with a
-// release refusal's `category`).
-export type ToolAnswer = Record<string, unknown> | { isError: true; text: string } | { rejected: string[]; category?: string } | { httpStatus: number } | { unstructured: string };
+// (an error result whose structured content lists the reasons, with the
+// refusal's `category` and, for batch_pending_review, `pending_batch_id`).
+export type ToolAnswer = Record<string, unknown> | { isError: true; text: string } | { rejected: string[]; category?: string; pending_batch_id?: string } | { httpStatus: number } | { unstructured: string };
 export type ToolHandler = (args: Record<string, unknown>, index: number) => ToolAnswer;
 
 // How the fake answers /mcp/authorize: a redirect with a code, or with
@@ -110,6 +113,8 @@ export type FakeEditorial = {
 	endSessions(): void;
 	// The ids of the batches stored, one per stored batch.
 	staged: string[];
+	// Admits or rejects a submitted batch, as an editor on the review page would.
+	decideBatch(batchId: string, decision: 'admitted' | 'rejected'): void;
 	// Every evidence upload asked for, in order, refused or not.
 	uploads: Array<{ caseId: string; sha256: string; fileName: string | null; size: number; status: number }>;
 	// The most uploads the service was answering at once (see `uploadDelayMs`).
@@ -157,11 +162,14 @@ export const fakeStoryArc = (id: string, version: number, title: string) => ({ i
 export const fakeMembership = (id: string, version: number, claim: FakeRef, event: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, event_ref: event });
 export const fakeAssessment = (id: string, version: number, claim: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, verdict: 'verified' });
 
-// What the service holds: the cases registered, the batches stored, the
-// records admitted and the releases staged.
+// What the service holds: the cases registered, the batches stored (each
+// one's case, request hash and status), the records admitted and the
+// releases staged.
 type Held = {
 	cases: Map<string, string>;
 	batches: Map<string, string>;
+	requestHashes: Map<string, string>;
+	batchStatuses: Map<string, 'submitted' | 'admitted' | 'rejected'>;
 	issued: number;
 	files: Map<string, Set<string>>;
 	knowledge: Map<string, KnowledgeRecords>;
@@ -176,6 +184,8 @@ const currentOf = (records: Array<Record<string, unknown>> = []) => {
 	for (const record of records) if (((current.get(String(record.id))?.version as number) ?? 0) < (record.version as number)) current.set(String(record.id), record);
 	return [...current.values()];
 };
+// The service's own hash of a submit request, which an identical resend matches.
+const requestHash = (request: unknown) => createHash('sha256').update(JSON.stringify(request)).digest('hex');
 const sameRef = (a: FakeRef, b: FakeRef) => a.id.type === b.id.type && a.id.uuid === b.id.uuid && a.version === b.version;
 
 // start_publication_review's checks and inclusion, as the newsroom's
@@ -236,7 +246,20 @@ function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): 
 		batch_infos: [],
 		release_infos: [...held.releases.values()].filter((release) => release.caseId === id).map(releaseInfo),
 	});
-	const batchInfo = (id: string) => ({ id, case_id: held.batches.get(id), status: 'submitted', created_by: 'journalist@newsroom.example', submitted_at: '2026-11-11T10:00:00Z' });
+	// The decision checks run after the service answered (fieldpress-app #73):
+	// a fresh batch's are still pending, a decided one's completed. Spotlight
+	// reads neither field.
+	const batchInfo = (id: string) => ({
+		id,
+		case_id: held.batches.get(id),
+		status: held.batchStatuses.get(id) ?? 'submitted',
+		created_by: 'journalist@newsroom.example',
+		submitted_at: '2026-11-11T10:00:00Z',
+		request_hash: held.requestHashes.get(id) ?? null,
+		decision_check_summary: held.batchStatuses.has(id)
+			? { status: 'completed', completed_count: 2, check_count: 2, attempt_count: 1, last_updated_at: '2026-11-11T10:05:00Z' }
+			: { status: 'pending', completed_count: 0, check_count: 2, attempt_count: 0, last_updated_at: '2026-11-11T10:00:00Z' },
+	});
 	// The status read carries the review address too (fieldpress-app #42).
 	const batchStatus = (id: string) => ({ ...batchInfo(id), review_url: reviewUrl() });
 	return {
@@ -250,14 +273,28 @@ function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): 
 		get_case_info: (args) => (held.cases.has(String(args.case_id)) ? caseInfo(String(args.case_id)) : missing('case')),
 		start_case_review: (args) => {
 			const request = args.request as { case_id: string; batch_id: string };
-			if (held.batches.has(request.batch_id)) return { rejected: [`batch_id: batch ${request.batch_id} was already submitted`] };
-			return {
-				batch: { batch_info: { ...batchInfo(request.batch_id), case_id: request.case_id }, records: {} },
+			const answer = () => ({
+				batch_info: { ...batchInfo(request.batch_id), case_id: request.case_id, request_hash: requestHash(request) },
 				review_url: reviewUrl(),
 				warnings: [],
 				integrity_status: 'passed',
-				decision_check_status: 'not_implemented',
-			};
+				file_check_status: 'passed',
+				time_order_check_status: 'not_implemented',
+			});
+			if (held.batches.has(request.batch_id)) {
+				return held.requestHashes.get(request.batch_id) === requestHash(request)
+					? answer()
+					: { rejected: [`batch_id: batch ${request.batch_id} was already submitted with different content`], category: 'conflict' };
+			}
+			const pending = [...held.batches].find(([id, caseId]) => caseId === request.case_id && (held.batchStatuses.get(id) ?? 'submitted') === 'submitted')?.[0];
+			if (pending) {
+				return {
+					rejected: [`case_id: knowledge batch ${pending} of this case, submitted 2026-11-11, is waiting for review; submit again once its review is finished`],
+					category: 'batch_pending_review',
+					pending_batch_id: pending,
+				};
+			}
+			return answer();
 		},
 		// One entry per distinct digest, in the order first listed.
 		prepare_evidence_upload: (args) => {
@@ -350,7 +387,7 @@ export async function startFakeEditorial(
 	const counts = new Map<string, number>();
 	let sessions = 0;
 	const ended = new Set<string>();
-	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), issued: 0, files: new Map(), knowledge: new Map(), releases: new Map(), clock: 0 };
+	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), requestHashes: new Map(), batchStatuses: new Map(), issued: 0, files: new Map(), knowledge: new Map(), releases: new Map(), clock: 0 };
 	const uploads: FakeEditorial['uploads'] = [];
 	let uploading = 0;
 	let mostUploadsAtOnce = 0;
@@ -584,8 +621,10 @@ export async function startFakeEditorial(
 			let answer: ToolAnswer = handler ? handler(args, index) : { isError: true as const, text: `Unknown tool: '${tool}'` };
 			// A batch the service accepted is stored under its id, whoever answered.
 			const sent = tool === 'start_case_review' ? (args.request as { case_id?: string; batch_id?: string } | undefined) : undefined;
-			if (sent?.batch_id && 'batch' in answer && !held.batches.has(sent.batch_id)) {
+			// A stored batch, in either answer shape (fieldpress-app #73 flattened it).
+			if (sent?.batch_id && ('batch_info' in answer || 'batch' in answer) && !held.batches.has(sent.batch_id)) {
 				held.batches.set(sent.batch_id, String(sent.case_id));
+				held.requestHashes.set(sent.batch_id, requestHash(sent));
 				staged.push(sent.batch_id);
 			}
 			if ('httpStatus' in answer && typeof answer.httpStatus === 'number') {
@@ -594,7 +633,11 @@ export async function startFakeEditorial(
 			}
 			if ('unstructured' in answer && typeof answer.unstructured === 'string') answer = { unstructured: answer.unstructured };
 			const refusal = 'rejected' in answer && Array.isArray(answer.rejected)
-				? { ...(typeof answer.category === 'string' ? { category: answer.category } : tool === 'start_publication_review' ? { category: 'invalid' } : {}), errors: answer.rejected }
+				? {
+					...(typeof answer.category === 'string' ? { category: answer.category } : tool === 'start_publication_review' ? { category: 'invalid' } : {}),
+					...(typeof answer.pending_batch_id === 'string' ? { pending_batch_id: answer.pending_batch_id } : {}),
+					errors: answer.rejected,
+				}
 				: undefined;
 			result = refusal
 				? { content: [{ type: 'text', text: JSON.stringify(refusal) }], structuredContent: refusal, isError: true }
@@ -644,6 +687,10 @@ export async function startFakeEditorial(
 			for (let n = 1; n <= sessions; n += 1) ended.add(`fake-session-${n}`);
 		},
 		staged,
+		decideBatch: (batchId, decision) => {
+			if (held.batchStatuses.get(batchId) !== undefined || !held.batches.has(batchId)) throw new Error(`no submitted batch ${batchId}`);
+			held.batchStatuses.set(batchId, decision);
+		},
 		uploads,
 		get mostUploadsAtOnce() {
 			return mostUploadsAtOnce;

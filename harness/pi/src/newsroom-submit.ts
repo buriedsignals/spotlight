@@ -16,14 +16,16 @@
 // waits. It reads no token from the environment and prints none. The outcome
 // is one JSON object on stdout, without the review address.
 //
-// Exit codes: 0 submitted; 3 the batch was not accepted: the newsroom refused
-// it, or an evidence file it cites must be fixed first (the reasons are in the
-// outcome); 4 the sign-in did not happen or was refused; 5 the service
-// could not be used; 2 anything else, with the reason on stderr.
+// Exit codes: 0 submitted, or already submitted by an earlier run (the
+// outcome's state is `already_submitted`, and nothing is sent); 3 the batch
+// was not accepted: the newsroom refused it, or an evidence file it cites
+// must be fixed first (the reasons are in the outcome); 4 the sign-in did not
+// happen or was refused; 5 the service could not be used; 2 anything else,
+// with the reason on stderr.
 //
 // It runs on Node's built-ins alone: no `npm install`.
 import { basename, resolve } from 'node:path';
-import { ensureCaseRegistered, submitCase } from './editorial.ts';
+import { ensureCaseRegistered, submitCase, submittedBatch } from './editorial.ts';
 import type { HarnessConfig } from './config.ts';
 import type { Redactor } from './log.ts';
 import { TOKEN_ENV, Usage, newsroomSession, runCommand, written } from './newsroom-command.ts';
@@ -38,6 +40,13 @@ async function submit(argv: readonly string[], env: NodeJS.ProcessEnv, options: 
 	const caseId = basename(caseDir);
 	// What ensureCaseRegistered reads of the launcher's configuration.
 	const config = { caseDir, caseId, editorial: { url, tokenEnv: TOKEN_ENV, caseTitle: env.SPOTLIGHT_CASE_TITLE?.trim() || caseId } } as HarnessConfig;
+	// A rerun after a completed submission sends nothing and needs no sign-in.
+	const submitted = await submittedBatch(runPackage, caseDir);
+	if (submitted !== undefined) {
+		await written(process.stdout, `${redactor.redact(JSON.stringify({ state: 'already_submitted', batch_id: submitted }))}\n`);
+		await written(process.stderr, `newsroom-submit: this case's batch was already submitted (batch ${submitted}); nothing was sent.\n`);
+		return 0;
+	}
 	// Sign-in happens here, before the case is registered: a sign-in that
 	// fails the first time leaves the case untouched.
 	await client.connect();
