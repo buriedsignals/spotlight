@@ -519,6 +519,15 @@ export class EditorialClient {
 				errors: result.structuredContent.errors.slice(0, 200).map(String),
 			}) as Record<string, unknown>;
 		}
+		if (result.isError && tool === 'resolve_decision_flags') {
+			// The service refused the resolutions and stored nothing. Its refusals
+			// are plain text with no category; the caller reads the review again
+			// to tell a stale revision from the rest, and passes the text on.
+			return this.sanitize({
+				rejected: true,
+				errors: [(text || 'the Editorial MCP refused the resolutions without a reason').replace(/(?:\bhttps?:)?\/\/\S+/gi, '[address removed]').slice(0, 20_000)],
+			}) as Record<string, unknown>;
+		}
 		if (result.isError) {
 			throw new EditorialToolError(`${tool}: ${this.#said(text || 'the Editorial MCP reported an error').replace(/(?:\bhttps?:)?\/\/\S+/gi, '[address removed]')}`);
 		}
@@ -538,6 +547,10 @@ export class EditorialClient {
 				((tool === 'register_case' || tool === 'get_case_info') && !uuidOf(value.id)) ||
 				(tool === 'get_case_info' && value.release_infos !== undefined && !(Array.isArray(value.release_infos) && value.release_infos.every((info) => isObject(info) && uuidOf(info.id) && nonEmpty(info.status)))) ||
 				(tool === 'get_case_knowledge' && !isObject(value.records)) ||
+				// Case Review amendments (editorial-resolve.ts checks the rest).
+				(tool === 'get_knowledge_batch_review' && !(isObject(value.batch) && isObject(value.batch.records) && (value.approval_readiness === null || isObject(value.approval_readiness)))) ||
+				(tool === 'resolve_decision_flags' && value.rejected !== true &&
+					!(isObject(value.batch_info) && Number.isSafeInteger(value.review_revision) && (value.review_revision as number) > 0 && isObject(value.approval_readiness))) ||
 				(tool === 'start_publication_review' && value.rejected !== true && !release(value)) ||
 				(tool === 'get_release' && !release(value)) ||
 				(carriesReview && value.rejected !== true && value.review_url !== undefined && !(typeof value.review_url === 'string' && /^https?:$/.test(URL.parse(value.review_url)?.protocol ?? ''))) ||

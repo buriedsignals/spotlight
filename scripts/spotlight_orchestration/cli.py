@@ -186,6 +186,61 @@ NEWSROOM_RELEASE = (
 )
 
 
+# The same case, before the journalist approves the batch: the newsroom's
+# reviewer may hand decision flags back to the agent during Case Review.
+# Spotlight cannot know when, so the note is conditional too.
+NEWSROOM_CASE_REVIEW = (
+    "Newsroom edition. This case's batch was submitted to the newsroom. Only when the journalist says the reviewer "
+    "handed decision flags back (saved Amend or Investigate further on the review page): run "
+    "`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list`. It lists the flags handed "
+    "over, each with its code, reason and excerpts, the reviewer's note, the claim, the claim's `assessments` "
+    "(each with its `assessment_id`), its `basis_candidates` and the actions it allows. If it gives a `notice`, "
+    "give it to the member first. Go through them with the "
+    "journalist one flag at a time. Amend allows only accept_with_amendments, which either revises one of the "
+    "claim's assessments (verdict, confidence, rationale or verification methods) or adds a new assessment of "
+    "the claim. A verified, disputed or false verdict needs verification methods and a basis: a revision cannot "
+    "add a basis, so for an assessment with none, add a new one resting on `basis_candidates`. "
+    "Investigate further allows exclude (the claim leaves the batch), accept_with_reason, or accept_with_amendments. "
+    "A flag listed with no actions cannot be resolved here; the journalist decides it on the review page. "
+    "Every decision needs a reason: draft it and have the journalist confirm it; the newsroom shows the agent as "
+    "its author. You may research a flag further when it helps the decision and `web_research` is true; keep it "
+    "light, use it only for the decision and its reason, and attach no evidence: a revision keeps the assessment's "
+    "basis, and a new assessment rests only on records already in the batch. Research here writes nothing into the case folder: no fetched page, note or log entry, because a "
+    "changed case file, such as data/investigation-log.json, undoes the case's submitted state. When "
+    "`web_research` is false (a sensitive or protected case), do no web research; use only what the case "
+    "already holds. "
+    "Never edit data/fact-check.json or any other case file for these decisions: the newsroom keeps the amended "
+    "assessments, and the case keeps only a receipt. Then send every decision at once: the same command with "
+    "`--send --revision N` (N exactly as --list printed review_revision) and, on stdin, "
+    "{\"decisions\": [{\"flag_id\": ..., \"action\": ..., \"reason\": ...}]}, with flag IDs exactly as "
+    "--list printed them. Only with accept_with_amendments, a decision either revises, with \"assessment\": {only "
+    "the fields that change} and, when the claim has several, \"assessment_id\", or adds, with "
+    "\"add_assessment\": {\"verdict\", \"confidence\", \"rationale\", \"verification_methods\", \"basis_ids\": "
+    "[basis_id values from that flag's basis_candidates]}. Flags on the same claim that should share one new "
+    "assessment give the same \"add_key\" and the same add_assessment. When a decision adds, put your model's ID "
+    "in a top-level \"model\". Never edit or invent an ID. The command opens the review page; the journalist "
+    "approves the batch there, not you. "
+    "Run the command in the background and watch its output, because it may wait for the member and a "
+    "foreground command shows nothing until it exits. Allow it up to 20 minutes. If a line starting with "
+    "`SPOTLIGHT_SIGN_IN_URL: ` appears, give the member the address on that line exactly as printed and say "
+    "that a browser sign-in to the newsroom is needed; the command goes on by itself once they have signed in. "
+    "The line after it says whether a browser was opened: if one was, the member needs the address only if no "
+    "sign-in page appeared. If you cannot run commands in the background and no browser opens, ask the member "
+    "to run the same command in their own terminal. "
+    "Exit 0: listed, or the decisions were applied (state `resolved`); never send them again, even when a "
+    "`notice` says the receipt was not recorded or the page did not open. Give the member any `notice` and the "
+    "flags `readiness` still lists as unresolved. Exit 3: nothing was applied. `stale`: the review changed; "
+    "`not_applied`: the answer was lost and the decisions did not show as applied when checked. For both, list "
+    "again and go through what is still handed over before deciding again. `refused`: give the "
+    "member the newsroom's errors as written and stop. `not_submitted`: the case's batch was never submitted, "
+    "or the case changed since; give the member the reasons and stop. Exit 4: the sign-in did not happen; give the member the "
+    "message and stop. Exit 5: the newsroom's service could not be used; give the member the message, which "
+    "says what to change (in a sandboxed shell, the newsroom's host must be allowed on the network), and stop. "
+    "Exit 2: a setting, an argument or a decision is wrong, or the case cannot record the resolution; nothing "
+    "was sent. Fix a decision with the journalist and send again; otherwise give the member the message and stop."
+)
+
+
 def _submitted_to_newsroom(status: dict[str, object], case_dir: str) -> bool:
     ingest = status.get("ingest")
     if status.get("next_phase") != "complete" or not isinstance(ingest, dict) or ingest.get("state") != "completed":
@@ -202,16 +257,16 @@ def _with_newsroom_note(status: dict[str, object], case_dir: str) -> dict[str, o
         # newsroom edition, nothing to submit: the note would mislead.
         if material_only_case(Path(case_dir).resolve()):
             return status
-        key, note = "newsroom_edition", NEWSROOM_INGEST
+        notes = {"newsroom_edition": NEWSROOM_INGEST}
     elif _submitted_to_newsroom(status, case_dir):
-        key, note = "newsroom_release", NEWSROOM_RELEASE
+        notes = {"newsroom_case_review": NEWSROOM_CASE_REVIEW, "newsroom_release": NEWSROOM_RELEASE}
     else:
         return status
     try:
         newsroom = review.ingest_mode() == "newsroom"
     except OrchestrationError:
         return status
-    return {**status, key: note} if newsroom else status
+    return {**status, **notes} if newsroom else status
 
 
 def dispatch(args: argparse.Namespace) -> dict[str, object] | None:
