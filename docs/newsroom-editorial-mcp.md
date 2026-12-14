@@ -72,13 +72,14 @@ token and are unaffected.
 
 | Tool | When | Called by |
 |---|---|---|
-| `create_ids` | Case start and Submit | The harness: one id per case, one per batch and one per new record |
+| `create_ids` | Case start, Submit, and Case Review amendments that add an assessment | The harness: one id per case, one per batch and one per new record; `newsroom-resolve.ts`: one per new assessment |
 | `register_case`, `get_case_info` | Case start | The harness |
 | `search_knowledge`, `get_record`, `traverse`, `coverage` | Brief, Methodology, Investigation cycles, the prior-knowledge research lane | Agents (investigator, fact-checker), the lane runner |
 | `prepare_evidence_upload` | Ingest, before a batch that cites evidence files is sent | The harness |
 | `start_case_review` | Ingest, after the member requested it | The harness |
 | `get_knowledge_batch_info` | Right after a stored batch, and when a submission resumes | The harness |
 | `get_case_knowledge`, `start_publication_review`, `get_release` | Publication review, once the newsroom admitted a batch | `newsroom-release.ts` (see "Publication review") |
+| `get_knowledge_batch_review`, `resolve_decision_flags` | Case Review, when the reviewer handed decision flags back | `newsroom-resolve.ts` (see "Case Review amendments") |
 
 Every id is the service's. The harness keeps each id in the case before it
 uses it, so a lost answer never leaves the service holding a case, a batch or
@@ -333,6 +334,152 @@ Settings, sign-in and output are the submit command's. Exit codes:
 | 4 | The sign-in did not happen or was refused, as for submit. |
 | 5 | The newsroom's service could not be used, or it does not offer publication review yet, or the case's own record could not be checked or written. |
 | 2 | A setting or an argument is wrong, or the case could not record a release (`newsroom-package.py release-check`: an install not in newsroom mode, for one). Nothing was sent. |
+
+### Case Review amendments
+
+While the journalist reviews a submitted batch, the newsroom's decision
+checks may raise flags on its claims. On the review page the journalist can
+hand a flag back to the agent by saving it as **Amend** or **Investigate
+further**, with an optional note. The status of a submitted case carries the
+step in a `newsroom_case_review` field, next to `newsroom_release`; Spotlight
+cannot tell what stage the review is in, so the agent acts only when the
+journalist says flags were handed back. The agent runs:
+
+```
+NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list
+NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --send --revision N  < decisions JSON
+```
+
+- `--list` reads `get_knowledge_batch_review` and prints the flags handed
+  over and not resolved yet: saved as `amend` or `investigate_further` and
+  listed in `approval_readiness.unresolved_flag_ids`. Each has its code,
+  reason and excerpts, the journalist's note, the claim's proposition, the
+  actions Spotlight can send, and:
+  - `assessments`: the claim's assessments in the batch, the submitted ones
+    with the review's `amended_assessments` in place and those an earlier
+    call added (`added_in_review`), each with its `assessment_id`;
+  - `basis_candidates`: what a new assessment may rest on, by `basis_id`
+    with its type and a short label. These are the claim's claim–passage
+    links and source positions in the batch, the passages they cite and
+    those passages' evidence. A record in the review's `excluded_refs` is
+    left out.
+
+  The outcome also gives `review_revision`, the flags the agent
+  already resolved, and the review's readiness, including the IDs of every
+  flag still unresolved. It also gives `web_research: false` for a
+  sensitive or protected case. That is advice to the agent: only the Pi
+  harness enforces it (see "Protected cases" in `CLAUDE.md`). When the
+  review answer's `can_review` is false, the signed-in account cannot change
+  the review, and a `notice` tells the member before any flag is discussed;
+  the list is still given, and the newsroom's refusal stays authoritative.
+- Amend allows only `accept_with_amendments`. Investigate further allows
+  `exclude`, `accept_with_reason` and `accept_with_amendments`. An amendment
+  either revises one of the claim's assessments in this batch (an `update`
+  of its verdict, confidence, rationale or verification methods) or adds a
+  new assessment of the claim. It never builds the next version of an
+  admitted assessment. A flag whose claim has no assessment in the batch is
+  listed as not revisable (`revisable: false`, with
+  `revise_unavailable_reason`), and an amendment can only add one
+  (`addable: true`). Exclude is offered only when the flag's single claim was
+  submitted in this batch, so a flag on several claims can be neither
+  excluded nor amended. A flag listed with no actions is left to the
+  journalist.
+- `--send` takes the decisions on stdin:
+
+  ```json
+  {"model": "<the model's ID, when a decision adds>",
+   "decisions": [{"flag_id": "...", "action": "...", "reason": "...",
+                  "assessment": {"confidence": "low"}, "assessment_id": "...",
+                  "add_assessment": {"verdict": "...", "confidence": "...", "rationale": "...",
+                                     "verification_methods": [], "basis_ids": []},
+                  "add_key": "..."}]}
+  ```
+
+  Every decision has a reason, which the journalist confirmed. The amendment
+  keys come only with `accept_with_amendments`, and a decision either
+  revises or adds:
+  - To revise, `assessment` holds only the fields that change.
+    `assessment_id` names the assessment when the claim has several.
+  - To add, `add_assessment` holds the verdict, confidence and rationale,
+    and optionally verification methods and `basis_ids` from the flag's
+    `basis_candidates`. The new assessment is at version 1 with an ID from
+    `create_ids`, and its provenance is `agent_candidate` with `model`.
+    Decisions on flags of the same claim that give one `add_key`, and the
+    same `add_assessment`, share one new assessment.
+  - A verified, disputed or false verdict needs verification methods and a
+    basis, as the newsroom requires. A revision cannot add a basis, so a
+    strong verdict for an assessment with none is a new assessment.
+
+  The command reads the review again, and stops as `stale` if its revision
+  is no longer N. It resolves each decision to its claim's assessment and
+  each `basis_id` to its record, so the model never types a ref. It groups
+  the decisions on one assessment into one update and refuses two different
+  values for one field. It sends an amendment that changes nothing with
+  refs only, and only for an assessment amended in an earlier call. It asks
+  `create_ids` for the new assessments' IDs only once the decisions are
+  checked. Then it calls `resolve_decision_flags` once, which applies all or
+  nothing; the newsroom shows the added assessments in
+  `amended_assessments`.
+- The review address is read from `get_knowledge_batch_info` before
+  anything is sent, and kept only in memory.
+- Once the newsroom has applied the decisions, the outcome is `resolved`
+  (exit 0), whatever happens after. The case records
+  `receipts/resolution-<revision>.json` once
+  (`scripts/newsroom-package.py resolution`): what was sent and the readiness
+  the newsroom answered. The review page opens, and the outcome says what is
+  still unresolved. A receipt the case could not record
+  (`receipt_recorded: false`) or a page that did not open
+  (`review_opened: false`) is reported in a `notice`. The decisions are never
+  sent again.
+  The newsroom keeps the amended assessments and shows the agent as the
+  author of each resolution; the journalist approves the batch on the page.
+  The case's `data/fact-check.json`, its gate approvals and its sealed
+  ingest stay unchanged.
+- A refusal is plain error text with no category. The command does not
+  parse it. It reads the review again: at the same revision, the outcome is
+  `refused`, with the newsroom's text as written, except that any address
+  in it is replaced by `[address removed]`. If the revision moved, the
+  refusal may have come after the newsroom stored this request (Field Press
+  also reports an unhandled error after the commit as a tool error), so the
+  command checks whether the request shows as applied, as after a lost
+  answer: if so the outcome is `resolved` with `recovered`, otherwise
+  `stale` (list again). A re-read that fails after a refusal stops the
+  command (exit 5): the decisions may have been applied.
+- After a lost answer it reads the review again. A request that added an
+  assessment was applied if a new assessment it added shows among the
+  review's added assessments, even when the journalist changed a
+  disposition since: their IDs were issued for that request alone, and a
+  later call asks for new ones. Otherwise (no add, or the added assessment
+  dropped since) it was applied if every flag sent shows the agent's
+  resolution with the action sent. An
+  applied request is `resolved`, and the receipt is recorded with
+  `recovered`. That receipt is named after the revision read then, which may
+  be later than the one the decisions were stored at. Otherwise the outcome
+  is `not_applied`: the decisions did not show as applied when checked, and
+  the agent lists again before deciding again. Nothing is sent twice, and
+  the newsroom refuses a blind retry anyway.
+- `--send` on a batch already admitted or rejected sends nothing (exit 2).
+  A decision on a flag that is not handed over says why: the agent already
+  resolved it, the review excludes its claim, the journalist decided it or
+  has not marked it, or the newsroom no longer lists it as unresolved.
+- Research on an Investigate further flag is optional and light: it informs
+  only the decision and its reason. It attaches no evidence: a revision
+  keeps the assessment's basis, and a new assessment rests only on records
+  already in the batch. It writes nothing into the
+  case folder: a changed case file, such as `data/investigation-log.json`,
+  undoes the case's submitted state. A sensitive or protected case does no
+  web research; outside the Pi harness that rests on the agent following
+  `web_research`.
+
+Settings, sign-in and output are the submit command's. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Listed, or the decisions were applied (`resolved`). A `notice` is for the member, and may say that the receipt was not recorded or the page did not open. |
+| 3 | Nothing was applied: `stale`, `refused` (the newsroom refused the request), `not_applied`, `not_submitted` (the case's batch was never submitted, or the case changed since), or a tool error such as access denied. A case changed after it was submitted gives 3 on `--list` (`not_submitted`) but 2 on `--send`, where `resolution-check` refuses it. |
+| 4 | The sign-in did not happen or was refused, as for submit. |
+| 5 | The newsroom's service could not be used, or it does not offer Case Review amendments yet, or the case's own record could not be checked. A receipt the case could not write is a `notice` with exit 0. Also when the answer was lost, or a refusal came, and the review could not be read again: the decisions may have been applied, so list again before deciding again. |
+| 2 | A setting, an argument or a decision is wrong, or the case could not record a resolution (`newsroom-package.py resolution-check`). Nothing was sent. |
 
 ### Sign-in
 

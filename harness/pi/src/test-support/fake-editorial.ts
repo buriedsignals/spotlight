@@ -13,7 +13,12 @@
 // holds each case's admitted records (`admit`) and its releases: one pending
 // per case, staged with start_publication_review under the newsroom's
 // event-membership rule, and decided by the test (`decide`) as the review
-// page would.
+// page would. For Case Review amendments it holds each batch's decision
+// checks (`caseReview`, as the newsroom's worker would store them) and its
+// review: the journalist's page saves (`saveReview`) and the agent's
+// resolve_decision_flags, under fieldpress-app PR 8's rules
+// (domain/batches/flag_resolutions.py, assessment_amendments.py), updates
+// and added assessments both, with its refusals as plain error text.
 //
 // With `oauth`, it is also its own authorization server, as Field Press is
 // (a FastMCP OAuth proxy): protected-resource and authorization-server
@@ -127,6 +132,14 @@ export type FakeEditorial = {
 	releases: Map<string, FakeRelease>;
 	// Decides a pending release, as an editor on the review page would.
 	decide(releaseId: string, decision: 'approved' | 'rejected', reason?: string): void;
+	// Stores a batch's decision checks (registering the batch in `caseId` if
+	// it was not submitted here). `records` defaults to the submitted request's.
+	caseReview(batchId: string, setup: { caseId?: string; records?: KnowledgeRecords; checks: FakeCheck[] }): void;
+	// The journalist's page save: the dispositions, at the next revision. An
+	// agent's disposition saved unchanged keeps its mark.
+	saveReview(batchId: string, dispositions: Record<string, FakeDisposition>): void;
+	// Each batch's records, checks and saved review, by batch id.
+	caseReviews: Map<string, FakeCaseReview>;
 	// The default answer to a tool call, for a handler that wraps it.
 	serve(tool: string, args: Record<string, unknown>): ToolAnswer;
 	close(): Promise<void>;
@@ -151,6 +164,23 @@ export type FakeRelease = {
 	reason?: string;
 };
 
+// ── Case Review ──
+// A decision check; without `flags` it is still running (no result).
+export type FakeFlag = { id: string; code: string; reason: string; excerpts?: Array<Record<string, unknown>> };
+export type FakeCheck = { id: string; checker_code?: string; input_refs: FakeRef[]; flags?: FakeFlag[] };
+export type FakeDisposition = { action: string; reason?: string | null; excluded_refs?: FakeRef[]; is_resolved_by_agent?: boolean };
+export type FakeReview = {
+	revision: number;
+	disposition_by_flag_id: Record<string, FakeDisposition>;
+	amended_assessments: Array<Record<string, unknown>>;
+	amended_assessment_refs_by_flag_id: Record<string, FakeRef[]>;
+	// What the review leaves out of admission, with its cause. The fake
+	// computes only the cut (exclude dispositions) on each save, not Field
+	// Press's cascade or unused removals; a test sets those itself.
+	excluded_refs?: Array<{ ref: FakeRef; cause: Record<string, unknown> }>;
+};
+export type FakeCaseReview = { records: KnowledgeRecords; checks: FakeCheck[]; review: FakeReview | null };
+
 const PROVENANCE = { method: 'agent_candidate', model: 'fake-model' };
 export const ref = (type: string, uuid: string, version = 1): FakeRef => ({ id: { type, uuid }, version });
 // Records as get_case_knowledge returns them.
@@ -161,6 +191,9 @@ export const fakeEvent = (id: string, version: number, action: string, actors = 
 export const fakeStoryArc = (id: string, version: number, title: string) => ({ id, version, provenance: PROVENANCE, language: 'en', title, description: `${title}, as reported.` });
 export const fakeMembership = (id: string, version: number, claim: FakeRef, event: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, event_ref: event });
 export const fakeAssessment = (id: string, version: number, claim: FakeRef) => ({ id, version, provenance: PROVENANCE, claim_ref: claim, verdict: 'verified' });
+// A submitted assessment as get_knowledge_batch_review returns it.
+export const fakeBatchAssessment = (id: string, version: number, claim: FakeRef, fields: Record<string, unknown> = {}) =>
+	({ id, version, provenance: PROVENANCE, claim_ref: claim, verdict: 'unverified', confidence: 'medium', rationale: 'One source so far.', verification_methods: [], basis_refs: [], ...fields });
 
 // What the service holds: the cases registered, the batches stored (each
 // one's case, request hash and status), the records admitted and the
@@ -175,6 +208,9 @@ type Held = {
 	knowledge: Map<string, KnowledgeRecords>;
 	releases: Map<string, FakeRelease>;
 	clock: number;
+	// The request each stored batch was sent with, and its Case Review.
+	requests: Map<string, Record<string, unknown>>;
+	reviews: Map<string, FakeCaseReview>;
 };
 
 const ROOTS: Record<string, string> = { claim: 'claims', event: 'events', story_arc: 'story_arcs' };
@@ -223,6 +259,209 @@ function stageRelease(records: KnowledgeRecords, refs: FakeRef[]): { errors: str
 	return { errors, included: dependents, warnings };
 }
 
+const refName = (ref: FakeRef) => `${ref.id.type} ${ref.id.uuid} v${ref.version}`;
+const refKeyOf = (ref: FakeRef) => `${ref.id.type}:${ref.id.uuid}@${ref.version}`;
+const assessmentRef = (assessment: Record<string, unknown>) => ref('assessment', String(assessment.id), assessment.version as number);
+// The single claim among a check's inputs, as review_evaluation.get_flag_claim_ref.
+const flagClaim = (check: FakeCheck) => {
+	const claims = check.input_refs.filter((input) => input.id.type === 'claim');
+	return claims.length === 1 ? claims[0] : undefined;
+};
+// The submitted assessments with the review's amendments in place, as KnowledgeBatch.effective_records.
+function effectiveAssessments(state: FakeCaseReview): Array<Record<string, unknown>> {
+	const amended = new Map((state.review?.amended_assessments ?? []).map((assessment) => [refKeyOf(assessmentRef(assessment)), assessment]));
+	const submitted = state.records.assessments ?? [];
+	const submittedKeys = new Set(submitted.map((assessment) => refKeyOf(assessmentRef(assessment))));
+	return [...submitted.map((assessment) => amended.get(refKeyOf(assessmentRef(assessment))) ?? assessment), ...[...amended].filter(([key]) => !submittedKeys.has(key)).map(([, assessment]) => assessment)];
+}
+// As review_evaluation.evaluate_approval_readiness.
+function readinessOf(state: FakeCaseReview, checksComplete: boolean): Record<string, unknown> {
+	const dispositions = state.review?.disposition_by_flag_id ?? {};
+	const excluded = new Set(Object.values(dispositions).flatMap((disposition) => (disposition.action === 'exclude' ? (disposition.excluded_refs ?? []).map(refKeyOf) : [])));
+	const unresolved: string[] = [];
+	for (const check of state.checks) {
+		const claim = flagClaim(check);
+		const claimExcluded = !!claim && excluded.has(refKeyOf(claim));
+		for (const flag of check.flags ?? []) {
+			const action = dispositions[flag.id]?.action;
+			if ((action === undefined || action === 'amend' || action === 'investigate_further') && !claimExcluded) unresolved.push(flag.id);
+		}
+	}
+	return { unresolved_flag_ids: unresolved, has_records_to_admit: true, are_decision_checks_complete: checksComplete, notices: [], is_ready: checksComplete && unresolved.length === 0 };
+}
+// The cut of review_evaluation.evaluate_review: each ref an exclude
+// disposition names, with the flags that name it.
+function cutOf(dispositions: Record<string, FakeDisposition>): NonNullable<FakeReview['excluded_refs']> {
+	const byKey = new Map<string, { ref: FakeRef; flagIds: string[] }>();
+	for (const [flagId, disposition] of Object.entries(dispositions)) {
+		if (disposition.action !== 'exclude') continue;
+		for (const excludedRef of disposition.excluded_refs ?? []) {
+			const entry = byKey.get(refKeyOf(excludedRef)) ?? { ref: excludedRef, flagIds: [] };
+			entry.flagIds.push(flagId);
+			byKey.set(refKeyOf(excludedRef), entry);
+		}
+	}
+	return [...byKey.values()].map(({ ref: excludedRef, flagIds }) => ({ ref: excludedRef, cause: { kind: 'flag', flag_ids: flagIds } }));
+}
+const UPDATABLE = ['verdict', 'confidence', 'rationale', 'verification_methods'];
+const ASSESSMENT_KEYS = ['id', 'version', 'provenance', 'claim_ref', 'verdict', 'confidence', 'rationale', 'verification_methods', 'basis_refs'];
+// The records an assessment's basis_refs may point to, by type, and the batch
+// list each is submitted in.
+const BASIS_COLLECTIONS: Record<string, string> = {
+	claim_source_expression: 'claim_source_expressions',
+	source_position: 'source_positions',
+	source_expression: 'source_expressions',
+	evidence: 'evidence',
+};
+// The Assessment model's own checks (models.py): no extra fields, an agent
+// candidate names its model, basis_refs point to basis records, and a strong
+// verdict has both verification methods and a basis.
+function assessmentModelErrors(assessment: Record<string, unknown>, name: string): string[] {
+	const errors = Object.keys(assessment).filter((key) => !ASSESSMENT_KEYS.includes(key)).map((key) => `${name}.${key}: extra inputs are not permitted`);
+	const provenance = (assessment.provenance ?? {}) as Record<string, unknown>;
+	if (provenance.method === 'agent_candidate' && !provenance.model) errors.push(`${name}.provenance: agent_candidate provenance requires model`);
+	const basis = (assessment.basis_refs as FakeRef[] | undefined) ?? [];
+	basis.forEach((each, index) => {
+		if (!BASIS_COLLECTIONS[each.id.type]) errors.push(`${name}.basis_refs[${index}]: ${each.id.type} is not a basis record type`);
+	});
+	const methods = (assessment.verification_methods as unknown[] | undefined) ?? [];
+	if (['verified', 'disputed', 'false'].includes(String(assessment.verdict)) && !(methods.length > 0 && basis.length > 0)) {
+		errors.push(`${name}: verdict ${String(assessment.verdict)} requires verification_methods and basis_refs`);
+	}
+	return errors;
+}
+// An added assessment's integrity against the batch's records
+// (_find_added_assessment_errors through check_integrity): each basis ref
+// resolves to a record submitted in the batch, and a claim-passage link or
+// source position used as basis is on the assessment's own claim version.
+function addedAssessmentErrors(state: FakeCaseReview, assessment: Record<string, unknown>, name: string): string[] {
+	const errors: string[] = [];
+	const claim = assessment.claim_ref as FakeRef;
+	for (const basisRef of (assessment.basis_refs as FakeRef[] | undefined) ?? []) {
+		const at = `${name}.basis_refs[${refName(basisRef)}]`;
+		const basis = (state.records[BASIS_COLLECTIONS[basisRef.id.type]] ?? []).find((record) => record.id === basisRef.id.uuid && record.version === basisRef.version);
+		if (!basis) errors.push(`${at}: no admitted record lineage or exact in-batch target`);
+		else if ('claim_ref' in basis && refKeyOf(basis.claim_ref as FakeRef) !== refKeyOf(claim)) {
+			errors.push(`${at}: basis claim_ref must match ${name}.claim_ref, including both claim lineage and version`);
+		}
+	}
+	return errors;
+}
+// resolve_decision_flags's checks and application, as flag_resolutions.py and
+// assessment_amendments.py: the error texts, or the review it stores.
+function resolveFlags(state: FakeCaseReview, request: Record<string, unknown>, checksComplete: boolean): { errors: string[] } | { review: FakeReview } {
+	const errors: string[] = [];
+	const effective = new Map(effectiveAssessments(state).map((assessment) => [refKeyOf(assessmentRef(assessment)), assessment]));
+	const pendingIds = new Set([...effective.values()].map((assessment) => String(assessment.id)));
+	const changed = new Map<string, Record<string, unknown> | null>();
+	const changedRefs = new Map<string, FakeRef>();
+	const added = new Map<string, Record<string, unknown>>();
+	for (const change of (request.assessment_changes as Array<Record<string, unknown>> | undefined) ?? []) {
+		let changeRef: FakeRef;
+		let result: Record<string, unknown> | null = null;
+		if (change.operation === 'add') {
+			const assessment = change.assessment as Record<string, unknown>;
+			changeRef = assessmentRef(assessment);
+			result = assessment;
+			added.set(refName(changeRef), assessment);
+			errors.push(...assessmentModelErrors(assessment, refName(changeRef)));
+			if (pendingIds.has(String(assessment.id))) errors.push(`${refName(changeRef)}: assessment ${String(assessment.id)} is pending in this batch; update it instead`);
+		} else {
+			changeRef = change.assessment_ref as FakeRef;
+			const current = effective.get(refKeyOf(changeRef));
+			const proposed = Object.fromEntries(UPDATABLE.filter((field) => change[field] !== undefined && change[field] !== null).map((field) => [field, change[field]]));
+			if (!current) errors.push(`${refName(changeRef)}: no pending assessment with this ref in this batch; to revise an admitted assessment, add its next version`);
+			else if (Object.entries(proposed).every(([field, value]) => JSON.stringify(current[field]) === JSON.stringify(value))) errors.push(`${refName(changeRef)}: changes nothing in the assessment's latest content`);
+			else {
+				// _update_assessment rebuilds the result through the model.
+				result = { ...current, ...proposed };
+				errors.push(...assessmentModelErrors(result, refName(changeRef)));
+			}
+		}
+		if (changed.has(refKeyOf(changeRef))) {
+			errors.push(`${refName(changeRef)}: changed more than once`);
+			continue;
+		}
+		changed.set(refKeyOf(changeRef), result);
+		changedRefs.set(refKeyOf(changeRef), changeRef);
+	}
+	const amendedByKey = new Map<string, Record<string, unknown> | null>((state.review?.amended_assessments ?? []).map((assessment) => [refKeyOf(assessmentRef(assessment)), assessment]));
+	for (const [key, assessment] of changed) amendedByKey.set(key, assessment);
+	const checkOf = new Map(state.checks.flatMap((check) => (check.flags ?? []).map((flag) => [flag.id, check] as const)));
+	const unresolved = new Set(readinessOf(state, checksComplete).unresolved_flag_ids as string[]);
+	const resolutions = (request.resolution_by_flag_id ?? {}) as Record<string, Record<string, unknown>>;
+	const named = new Set<string>();
+	const choiceErrors: string[] = [];
+	for (const [flagId, resolution] of Object.entries(resolutions)) {
+		const name = `flag ${flagId}`;
+		const check = checkOf.get(flagId);
+		if (!check) {
+			errors.push(`${name}: no flag with this ID in the batch's check report`);
+			continue;
+		}
+		const disposition = state.review?.disposition_by_flag_id[flagId];
+		const handover = !disposition
+			? 'not handed over; the journalist has not marked it amend or investigate_further'
+			: disposition.is_resolved_by_agent
+				? `already resolved by the agent as ${disposition.action}; the journalist marks it again to hand it back`
+				: disposition.action !== 'amend' && disposition.action !== 'investigate_further'
+					? `saved as ${disposition.action}, not handed over`
+					: !unresolved.has(flagId) ? 'inactive while the review excludes its claim' : undefined;
+		if (handover) {
+			errors.push(`${name}: ${handover}`);
+			continue;
+		}
+		if (disposition!.action === 'amend' && resolution.action !== 'accept_with_amendments') {
+			errors.push(`${name}: saved as amend, which allows only accept_with_amendments`);
+			continue;
+		}
+		if (resolution.action === 'accept_with_reason') continue;
+		const claim = flagClaim(check);
+		if (!claim) {
+			errors.push(`${name}: ${String(resolution.action)} needs a flag on a single claim`);
+			continue;
+		}
+		if (resolution.action === 'exclude') {
+			const submittedClaim = (state.records.claims ?? []).some((record) => refKeyOf(ref('claim', String(record.id), record.version as number)) === refKeyOf(claim));
+			// check_review_choices, which runs only once the first checks pass.
+			if (!submittedClaim) choiceErrors.push(`${name} excludes ${refName(claim)}: not submitted in this batch`);
+			continue;
+		}
+		const seen = new Set<string>();
+		for (const amendedRef of (resolution.amended_assessment_refs as FakeRef[] | undefined) ?? []) {
+			const at = `${name} names ${refName(amendedRef)}`;
+			const key = refKeyOf(amendedRef);
+			named.add(key);
+			if (seen.has(key)) errors.push(`${at}: named more than once`);
+			else if (!amendedByKey.has(key)) errors.push(`${at}: not amended in this request or the saved review`);
+			else if (amendedByKey.get(key) && refKeyOf(amendedByKey.get(key)!.claim_ref as FakeRef) !== refKeyOf(claim)) {
+				errors.push(`${at}: assesses ${refName(amendedByKey.get(key)!.claim_ref as FakeRef)}, not the flag's ${refName(claim)}`);
+			}
+			seen.add(key);
+		}
+	}
+	for (const [key, changeRef] of changedRefs) if (!named.has(key)) errors.push(`${refName(changeRef)}: changed, but no flag's resolution names it`);
+	if (errors.length > 0) return { errors };
+	if (choiceErrors.length > 0) return { errors: choiceErrors };
+	// The added assessments' integrity, checked only once the review choices pass.
+	const integrityErrors = [...added].flatMap(([name, assessment]) => addedAssessmentErrors(state, assessment, name));
+	if (integrityErrors.length > 0) return { errors: integrityErrors };
+	const review = state.review!;
+	const dispositions = { ...review.disposition_by_flag_id };
+	const links = Object.fromEntries(Object.entries(review.amended_assessment_refs_by_flag_id).map(([flagId, refs]) => [flagId, [...refs]]));
+	for (const [flagId, resolution] of Object.entries(resolutions)) {
+		const claim = flagClaim(checkOf.get(flagId)!);
+		if (resolution.action === 'accept_with_amendments') {
+			const kept = (links[flagId] ??= []);
+			for (const amendedRef of resolution.amended_assessment_refs as FakeRef[]) if (!kept.some((each) => refKeyOf(each) === refKeyOf(amendedRef))) kept.push(amendedRef);
+		}
+		dispositions[flagId] = { action: String(resolution.action), reason: String(resolution.reason), excluded_refs: resolution.action === 'exclude' ? [claim!] : [], is_resolved_by_agent: true };
+	}
+	const amended = new Map(review.amended_assessments.map((assessment) => [refKeyOf(assessmentRef(assessment)), assessment]));
+	for (const [key, assessment] of changed) amended.set(key, assessment!);
+	return { review: { revision: review.revision + 1, disposition_by_flag_id: dispositions, amended_assessments: [...amended.values()], amended_assessment_refs_by_flag_id: links, excluded_refs: cutOf(dispositions) } };
+}
+
 function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): Record<string, ToolHandler> {
 	const missing = (what: string) => ({ isError: true as const, text: `no such ${what}` });
 	const releaseInfo = (release: FakeRelease) => ({
@@ -256,9 +495,32 @@ function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): 
 		created_by: 'journalist@newsroom.example',
 		submitted_at: '2026-11-11T10:00:00Z',
 		request_hash: held.requestHashes.get(id) ?? null,
-		decision_check_summary: held.batchStatuses.has(id)
-			? { status: 'completed', completed_count: 2, check_count: 2, attempt_count: 1, last_updated_at: '2026-11-11T10:05:00Z' }
-			: { status: 'pending', completed_count: 0, check_count: 2, attempt_count: 0, last_updated_at: '2026-11-11T10:00:00Z' },
+		decision_check_summary: held.reviews.has(id)
+			? checkSummary(held.reviews.get(id)!.checks)
+			: held.batchStatuses.has(id)
+				? { status: 'completed', completed_count: 2, check_count: 2, attempt_count: 1, last_updated_at: '2026-11-11T10:05:00Z' }
+				: { status: 'pending', completed_count: 0, check_count: 2, attempt_count: 0, last_updated_at: '2026-11-11T10:00:00Z' },
+	});
+	const checkSummary = (checks: FakeCheck[]) => {
+		const completed = checks.filter((check) => check.flags !== undefined).length;
+		return { status: completed === checks.length ? 'completed' : 'running', completed_count: completed, check_count: checks.length, attempt_count: 1, last_updated_at: '2026-11-11T10:05:00Z' };
+	};
+	const checksComplete = (id: string) => checkSummary(held.reviews.get(id)!.checks).status === 'completed';
+	const submitted = (id: string) => (held.batchStatuses.get(id) ?? 'submitted') === 'submitted';
+	const checkAnswer = (check: FakeCheck) => ({
+		id: check.id,
+		checker_code: check.checker_code ?? 'claim_support',
+		input_refs: check.input_refs,
+		result: check.flags === undefined
+			? null
+			: {
+				id: check.id,
+				input_refs: check.input_refs,
+				checker_code: check.checker_code ?? 'claim_support',
+				outcome: check.flags.length > 0 ? 'flagged' : 'passed',
+				flags: check.flags.map((flag) => ({ ...flag, excerpts: flag.excerpts ?? [{ ref: check.input_refs[0], field: 'proposition', text: 'Acme paid Doe', start_pos: 0 }] })),
+				insufficient_context_reason: null,
+			},
 	});
 	// The status read carries the review address too (fieldpress-app #42).
 	const batchStatus = (id: string) => ({ ...batchInfo(id), review_url: reviewUrl() });
@@ -334,6 +596,31 @@ function defaults(held: Held, reviewUrl: () => string, maxUploadBytes: number): 
 			return release && release.caseId === String(args.case_id) ? releaseAnswer(release) : { isError: true, text: 'Release not found' };
 		},
 		get_knowledge_batch_info: (args) => (held.batches.has(String(args.batch_id)) ? batchStatus(String(args.batch_id)) : missing('batch')),
+		get_knowledge_batch_review: (args) => {
+			const id = String(args.batch_id);
+			const state = held.reviews.get(id);
+			if (!held.batches.has(id) || !state) return { isError: true, text: 'Batch not found' };
+			return {
+				case_name: held.cases.get(held.batches.get(id)!) ?? 'Case',
+				batch: { batch_info: batchInfo(id), records: state.records, integrity_warnings: [], decision_checks: state.checks.map(checkAnswer), review: state.review },
+				approval_readiness: submitted(id) ? readinessOf(state, checksComplete(id)) : null,
+				can_review: true,
+				pending_release_id: null,
+			};
+		},
+		resolve_decision_flags: (args) => {
+			const request = (args.request ?? {}) as Record<string, unknown>;
+			const id = String(request.batch_id);
+			const state = held.reviews.get(id);
+			if (!held.batches.has(id) || !state) return { isError: true, text: 'Batch not found' };
+			if (!submitted(id)) return { isError: true, text: held.batchStatuses.get(id) === 'admitted' ? 'An admitted batch cannot be resolved' : 'A rejected batch cannot be resolved' };
+			const revision = state.review?.revision ?? 0;
+			if (request.expected_revision !== revision) return { isError: true, text: `The review is at revision ${revision}, not ${String(request.expected_revision)}; reload it` };
+			const resolved = resolveFlags(state, request, checksComplete(id));
+			if ('errors' in resolved) return { isError: true, text: `Invalid flag resolution: ${resolved.errors.join('; ')}` };
+			state.review = resolved.review;
+			return { batch_info: batchInfo(id), review_revision: resolved.review.revision, approval_readiness: readinessOf(state, checksComplete(id)) };
+		},
 		search_knowledge: (args) => ({
 			records: [{ record_id: 'claim:prior-1', kind: 'claim', title: 'Prior reporting on Acme', summary: `Approved record for "${String(args.query)}": Acme paid Doe in 2024.` }],
 		}),
@@ -387,7 +674,7 @@ export async function startFakeEditorial(
 	const counts = new Map<string, number>();
 	let sessions = 0;
 	const ended = new Set<string>();
-	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), requestHashes: new Map(), batchStatuses: new Map(), issued: 0, files: new Map(), knowledge: new Map(), releases: new Map(), clock: 0 };
+	const held: Held = { cases: new Map((options.cases ?? []).map((id) => [id, id])), batches: new Map(), requestHashes: new Map(), batchStatuses: new Map(), issued: 0, files: new Map(), knowledge: new Map(), releases: new Map(), clock: 0, requests: new Map(), reviews: new Map() };
 	const uploads: FakeEditorial['uploads'] = [];
 	let uploading = 0;
 	let mostUploadsAtOnce = 0;
@@ -625,6 +912,7 @@ export async function startFakeEditorial(
 			if (sent?.batch_id && ('batch_info' in answer || 'batch' in answer) && !held.batches.has(sent.batch_id)) {
 				held.batches.set(sent.batch_id, String(sent.case_id));
 				held.requestHashes.set(sent.batch_id, requestHash(sent));
+				held.requests.set(sent.batch_id, sent as Record<string, unknown>);
 				staged.push(sent.batch_id);
 			}
 			if ('httpStatus' in answer && typeof answer.httpStatus === 'number') {
@@ -709,6 +997,36 @@ export async function startFakeEditorial(
 			if (decision === 'approved') release.approvedAt = new Date(Date.UTC(2026, 11, 2, 0, (held.clock += 1))).toISOString();
 			else release.reason = reason;
 		},
+		caseReview: (batchId, setup) => {
+			if (!held.batches.has(batchId)) {
+				if (!setup.caseId) throw new Error(`no batch ${batchId}: give its caseId`);
+				held.batches.set(batchId, setup.caseId);
+			}
+			const sent = held.requests.get(batchId) ?? {};
+			const records = setup.records ?? Object.fromEntries(Object.entries(sent).filter(([, value]) => Array.isArray(value))) as KnowledgeRecords;
+			held.reviews.set(batchId, { records, checks: setup.checks, review: held.reviews.get(batchId)?.review ?? null });
+		},
+		saveReview: (batchId, dispositions) => {
+			const state = held.reviews.get(batchId);
+			if (!state) throw new Error(`no Case Review for batch ${batchId}`);
+			const saved = state.review?.disposition_by_flag_id ?? {};
+			// As carry_agent_marks: the agent's mark stays only on a disposition
+			// equal to the saved one apart from the mark.
+			const plain = (disposition: FakeDisposition) => JSON.stringify([disposition.action, disposition.reason ?? null, (disposition.excluded_refs ?? []).map(refKeyOf)]);
+			const same = (a: FakeDisposition, b: FakeDisposition) => plain(a) === plain(b);
+			const kept: Record<string, FakeDisposition> = Object.fromEntries(Object.entries(dispositions).map(([flagId, disposition]) => {
+				const agents = saved[flagId]?.is_resolved_by_agent === true && same(saved[flagId], disposition);
+				return [flagId, agents ? saved[flagId] : { reason: null, excluded_refs: [], ...disposition, is_resolved_by_agent: false }];
+			}));
+			state.review = {
+				revision: (state.review?.revision ?? 0) + 1,
+				disposition_by_flag_id: kept,
+				amended_assessments: state.review?.amended_assessments ?? [],
+				amended_assessment_refs_by_flag_id: state.review?.amended_assessment_refs_by_flag_id ?? {},
+				excluded_refs: cutOf(kept),
+			};
+		},
+		caseReviews: held.reviews,
 		serve: (tool, args) => DEFAULTS[tool](args, 0),
 		close: () =>
 			new Promise<void>((done) => {

@@ -10,6 +10,8 @@
   python3 scripts/newsroom-package.py complete {CASE_DIR} --package-sha256 SHA --batch-id ID  < receipts JSON
   python3 scripts/newsroom-package.py release-check {CASE_DIR}
   python3 scripts/newsroom-package.py release {CASE_DIR} --release-id ID  < release receipt JSON
+  python3 scripts/newsroom-package.py resolution-check {CASE_DIR}
+  python3 scripts/newsroom-package.py resolution {CASE_DIR} --batch-id ID --revision N  < resolution receipt JSON
 
 Newsroom edition only (``knowledge_destination.mode`` is ``newsroom``), for an
 activated case whose ingestion was requested on the ingest page. The Pi
@@ -51,6 +53,14 @@ the newsroom's Publication Review (harness/pi/src/newsroom-release.ts). The
 release state is the newsroom's; nothing reads the receipt back.
 ``release-check`` refuses, before anything is sent, what would make
 ``release`` refuse as far as that can be known without writing.
+
+``resolution`` writes receipts/resolution-<revision>.json once for decision
+flags resolved in the newsroom's Case Review
+(harness/pi/src/newsroom-resolve.ts): what was sent and the review revision
+the newsroom stored it at. The amended assessments are the newsroom's; the
+case's data/fact-check.json and the sealed ingest stay unchanged.
+``resolution-check`` refuses, before anything is sent, what would make
+``resolution`` refuse, and answers the batch the case submitted.
 
 Exit codes: 0 = done; 2 = refused (the reason is on stderr).
 """
@@ -275,16 +285,8 @@ def pending(case: Path) -> dict[str, Any]:
     with transaction(case) as descriptor:
         current = _read_data(case, descriptor, SUBMISSION) or {}
         if current.get("state") == "submitted":
-            # Submitted only while the resolver still counts the ingest as
-            # completed: a case changed since is asked to request ingestion again.
-            marker = load_ingestion_marker(case, descriptor)
-            ingest = status_for(case, load_state(case, descriptor), descriptor).get("ingest") or {}
-            batch_id = current.get("batch_id")
-            done = (ingest.get("state") == "completed" and marker.get("status") == "completed"
-                    and marker.get("destination") == "newsroom"
-                    and marker.get("package_sha256") == current.get("package_sha256")
-                    and isinstance(batch_id, str) and SAFE_ID.match(batch_id))
-            return {"pending": False, "submitted": True, "batch_id": batch_id} if done else {"pending": False}
+            batch_id = _submitted_batch_id(case, descriptor)
+            return {"pending": False, "submitted": True, "batch_id": batch_id} if batch_id else {"pending": False}
     if current.get("state") != "pending":
         return {"pending": False}
     key = current.get("idempotency_key")
@@ -294,6 +296,23 @@ def pending(case: Path) -> dict[str, Any]:
     if not (isinstance(batch_id, str) and SAFE_ID.match(batch_id)):
         raise Refused(f"{SUBMISSION} records a pending submission without a batch id")
     return {"pending": True, "idempotency_key": key, "batch_id": batch_id}
+
+
+def _submitted_batch_id(case: Path, descriptor: int) -> str | None:
+    """The batch id of the case's completed submission, under the caller's
+    transaction. Submitted only while the resolver still counts the ingest as
+    completed: a case changed since is asked to request ingestion again."""
+    current = _read_data(case, descriptor, SUBMISSION) or {}
+    if current.get("state") != "submitted":
+        return None
+    marker = load_ingestion_marker(case, descriptor)
+    ingest = status_for(case, load_state(case, descriptor), descriptor).get("ingest") or {}
+    batch_id = current.get("batch_id")
+    done = (ingest.get("state") == "completed" and marker.get("status") == "completed"
+            and marker.get("destination") == "newsroom"
+            and marker.get("package_sha256") == current.get("package_sha256")
+            and isinstance(batch_id, str) and SAFE_ID.match(batch_id))
+    return batch_id if done else None
 
 
 def _require_intent(case: Path, descriptor: int, package_sha256: str) -> None:
@@ -386,6 +405,12 @@ def release_check(case: Path) -> dict[str, Any]:
     Windows the case lock file, which registration already made).
     newsroom-release.ts runs it before it sends anything, so a release is
     not staged that this case cannot record."""
+    _require_receipt_writable(case)
+    return {"ok": True}
+
+
+def _require_receipt_writable(case: Path) -> None:
+    """``release_check``'s checks, which ``resolution_check`` shares."""
     _require_newsroom()
     with transaction(case) as descriptor:
         reference = _read_data(case, descriptor, CASE_REFERENCE) or {}
@@ -406,7 +431,6 @@ def release_check(case: Path) -> dict[str, Any]:
             raise Refused(f"{RECEIPTS} in the case cannot be opened: {exc}") from exc
         if not os.access(case / RECEIPTS, os.W_OK | os.X_OK):
             raise Refused(f"{RECEIPTS} in the case cannot be written")
-    return {"ok": True}
 
 
 def release(case: Path, release_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -439,10 +463,77 @@ def release(case: Path, release_id: str, payload: dict[str, Any]) -> dict[str, A
     return {"ok": True, "already_recorded": False, "receipt": f"{RECEIPTS}/{name}"}
 
 
+# What a resolution receipt may hold: what was sent and the readiness the
+# newsroom answered, never the review address (harness/pi/src/editorial-resolve.ts).
+RESOLUTION_RECEIPT_KEYS = frozenset(("batch_id", "expected_revision", "review_revision", "resolution_by_flag_id",
+                                     "assessment_changes", "approval_readiness", "recovered", "received_at"))
+
+
+NOT_SUBMITTED = "this case's batch was never submitted to the newsroom, or the case changed since it was"
+
+
+def _submitted_batch(case: Path) -> str:
+    """The batch id of the case's completed submission."""
+    with transaction(case) as descriptor:
+        batch_id = _submitted_batch_id(case, descriptor)
+    if batch_id is None:
+        raise Refused(NOT_SUBMITTED)
+    return batch_id
+
+
+def resolution_check(case: Path) -> dict[str, Any]:
+    """Refuses what would make ``resolution`` refuse whatever the newsroom
+    answers: ``release_check``'s checks and a case whose batch was never
+    submitted. Answers the submitted batch's id. It writes no case file.
+    newsroom-resolve.ts runs it before it sends anything, so no decision is
+    applied that this case cannot record."""
+    _require_receipt_writable(case)
+    return {"ok": True, "batch_id": _submitted_batch(case)}
+
+
+def resolution(case: Path, batch_id: str, revision: int, payload: dict[str, Any]) -> dict[str, Any]:
+    """Writes receipts/resolution-<revision>.json once, under the case lock,
+    for decision flags the newsroom resolved at that review revision of the
+    case's submitted batch. It leaves data/fact-check.json, the gate
+    approvals and the sealed ingest unchanged. A receipt already written
+    stands."""
+    _require_newsroom()
+    if not SAFE_ID.match(batch_id):
+        raise Refused("the batch id must be the service's id")
+    if revision < 1:
+        raise Refused("the review revision must be a positive number")
+    unexpected = sorted(set(payload) - RESOLUTION_RECEIPT_KEYS)
+    if unexpected:
+        raise Refused(f"a resolution receipt does not hold {', '.join(unexpected)}")
+    if payload.get("batch_id") != batch_id or payload.get("review_revision") != revision:
+        raise Refused("the receipt is for another batch or revision")
+    resolutions = payload.get("resolution_by_flag_id")
+    if not isinstance(resolutions, dict) or not resolutions:
+        raise Refused("the receipt needs the resolutions sent")
+    if not isinstance(payload.get("assessment_changes"), list):
+        raise Refused("the receipt needs the assessment changes sent")
+    name = f"resolution-{revision}.json"
+    with transaction(case) as descriptor:
+        reference = _read_data(case, descriptor, CASE_REFERENCE) or {}
+        if reference.get("confirmed") is not True:
+            raise Refused("this case was never registered with the newsroom")
+        submitted = _submitted_batch_id(case, descriptor)
+        if submitted is None:
+            raise Refused(NOT_SUBMITTED)
+        if submitted != batch_id:
+            raise Refused("the receipt is for another batch than the case submitted")
+        _ensure_receipts_folder(case)
+        with open_case_directory(case, (RECEIPTS,)) as directory:
+            if directory.entry_mode(name) is not None:
+                return {"ok": True, "already_recorded": True, "receipt": f"{RECEIPTS}/{name}"}
+        atomic_write_files(case, {f"{RECEIPTS}/{name}": _json_bytes(payload)})
+    return {"ok": True, "already_recorded": False, "receipt": f"{RECEIPTS}/{name}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("register", "pending", "ids", "request", "release-check"):
+    for name in ("register", "pending", "ids", "request", "release-check", "resolution-check"):
         sub.add_parser(name).add_argument("case_dir")
     for flag in ("--case-id", "--batch-id", "--out"):
         sub.choices["request"].add_argument(flag, required=True)
@@ -456,6 +547,10 @@ def main(argv: list[str] | None = None) -> int:
     released = sub.add_parser("release")
     released.add_argument("case_dir")
     released.add_argument("--release-id", required=True)
+    resolved = sub.add_parser("resolution")
+    resolved.add_argument("case_dir")
+    resolved.add_argument("--batch-id", required=True)
+    resolved.add_argument("--revision", type=int, required=True)
     args = parser.parse_args(argv)
     case = Path(args.case_dir).resolve()
     try:
@@ -474,6 +569,10 @@ def main(argv: list[str] | None = None) -> int:
             result = release_check(case)
         elif args.command == "release":
             result = release(case, args.release_id, _object(sys.stdin.read(), "the release receipt"))
+        elif args.command == "resolution-check":
+            result = resolution_check(case)
+        elif args.command == "resolution":
+            result = resolution(case, args.batch_id, args.revision, _object(sys.stdin.read(), "the resolution receipt"))
         elif args.command == "blocked":
             result = blocked(case, args.package_sha256, _object(sys.stdin.read(), "the rejection"), args.before_begin)
         else:

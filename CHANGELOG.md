@@ -4,6 +4,39 @@ All notable changes to Spotlight. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added — Case Review amendments for newsroom cases, without the launcher
+
+- `harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list` lists the decision
+  flags a newsroom reviewer handed back to the agent during Case Review
+  (saved as Amend or Investigate further). Each comes with its code, reason
+  and excerpts, the reviewer's note, the claim, its assessments (each with
+  an `assessment_id`), the records a new assessment may rest on
+  (`basis_candidates`) and the actions it allows.
+- `--send --revision N` sends the journalist's decisions, each with a reason,
+  in one `resolve_decision_flags` request (fieldpress-app PR 8). An
+  amendment revises one of the claim's assessments in the batch, or adds a
+  new one (`add_assessment` with `basis_ids`, an ID from `create_ids` and
+  the model as its provenance); flags of one claim can share an add
+  (`add_key`). A verified, disputed or false verdict needs verification
+  methods and a basis, as the newsroom requires. It records
+  `receipts/resolution-<revision>.json` through `newsroom-package.py
+  resolution` and opens the review page; the journalist approves there.
+- The case's `data/fact-check.json` and its gate approvals stay as sealed;
+  the newsroom keeps the amended assessments.
+- A stale revision, a refusal or a lost answer never applies anything twice:
+  the command reads the review again and says whether to list again. The
+  newsroom's refusal text is passed on as written. Once the newsroom has
+  applied the decisions the command exits 0; a receipt it could not record
+  or a page that did not open is a notice. `refused` is only the
+  newsroom's refusal; a case whose batch was never submitted, or that
+  changed since, is `not_submitted`.
+- `--list` gives a notice when the newsroom says the signed-in account
+  cannot change the review (`can_review`).
+- `web_research: false` in the list (a sensitive or protected case) is
+  advice to the agent; only the Pi harness enforces it.
+- The resolver's status for a submitted newsroom case carries the step in
+  `newsroom_case_review`, next to `newsroom_release`.
+
 ### Changed — The newsroom submit follows the newsroom's asynchronous review
 
 - The newsroom's service now stores a batch and answers at once, and runs

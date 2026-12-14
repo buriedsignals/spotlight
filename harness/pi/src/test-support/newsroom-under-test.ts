@@ -1,5 +1,5 @@
 // A newsroom command as the end-to-end tests run it (newsroom-submit-under-test.ts,
-// newsroom-release-under-test.ts): the command's own `main`, with the sign-in
+// newsroom-release-under-test.ts, newsroom-resolve-under-test.ts): the command's own `main`, with the sign-in
 // ports, the sign-in timeout, the token store and the browser opener taken
 // from the entry's own environment. The command itself reads none of these
 // variables.

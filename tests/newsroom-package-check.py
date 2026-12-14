@@ -234,16 +234,104 @@ class NewsroomPackage(GATES.CaseFixture):
         self.assertIn("not in newsroom mode", self.run_with(*write, payload=receipt, expect=2).stderr)
         self.assertIn("not in newsroom mode", self.run_seam(*check, expect=2).stderr)
 
-    def test_the_release_step_shows_only_on_a_newsroom_case_whose_batch_was_submitted(self) -> None:
+    def test_a_resolution_receipt_is_written_once_for_the_batch_the_case_submitted_and_holds_only_what_it_may(self) -> None:
+        batch = "00000000-0000-4000-8000-0000000ba7c4"
+        flag = "ffffffff-0000-4000-8000-000000000001"
+        assessment = {"id": {"type": "assessment", "uuid": "aaaaaaaa-0000-4000-8000-000000000001"}, "version": 1}
+        receipt = {"batch_id": batch, "expected_revision": 1, "review_revision": 2,
+                   "resolution_by_flag_id": {flag: {"action": "accept_with_amendments", "reason": "Lowered", "amended_assessment_refs": [assessment]}},
+                   "assessment_changes": [{"operation": "update", "assessment_ref": assessment, "confidence": "low"}],
+                   "approval_readiness": {"unresolved_flag_ids": [], "is_ready": True}, "received_at": "2026-12-14T12:00:00Z"}
+        reference = {"case_ref": "00000000-0000-4000-8000-00000000c0de", "title": "Case", "editorial_origin": "https://newsroom.example"}
+        check = lambda case, expect=0: self.run_seam("resolution-check", str(case), expect=expect)
+        write = lambda case, payload, *, batch_id=batch, revision="2", expect=0: self.run_with(
+            "resolution", str(case), "--batch-id", batch_id, "--revision", revision, payload=payload, expect=expect)
+
+        # Registered but never submitted: nothing to record, and the check says so first.
+        unsent = self.build("unsent", "ingest", "--clean", "--activated", "--proposal")
+        self.run_with("register", str(unsent), payload={**reference, "client_case_id": unsent.name, "confirmed": True})
+        self.assertIn("never submitted to the newsroom", check(unsent, expect=2).stderr)
+        self.assertIn("never submitted to the newsroom", write(unsent, receipt, expect=2).stderr)
+
+        case = self.submitted("resolved")
+        # Submitted, but never registered: refused, as for a release.
+        self.assertIn("never registered", check(case, expect=2).stderr)
+        self.assertIn("never registered", write(case, receipt, expect=2).stderr)
+        self.run_with("register", str(case), payload={**reference, "client_case_id": case.name, "confirmed": True})
+        # The check writes nothing and answers the batch the case submitted.
+        before = {path.relative_to(case): path.read_bytes() for path in case.rglob("*") if path.is_file()}
+        self.assertEqual(json.loads(check(case).stdout), {"ok": True, "batch_id": batch})
+        self.assertEqual({path.relative_to(case): path.read_bytes() for path in case.rglob("*") if path.is_file()}, before)
+        receipts = case / "receipts"
+        if os.name == "posix" and os.geteuid() != 0:
+            receipts.chmod(0o500)
+            try:
+                self.assertIn("receipts in the case cannot be written", check(case, expect=2).stderr)
+            finally:
+                receipts.chmod(0o700)
+
+        # Only the allowed keys, for this batch and revision, with what was sent.
+        other = "00000000-0000-4000-8000-0000000ba7c5"
+        for payload, options, reason in (
+                ({**receipt, "review_url": "https://newsroom.example/r?cap=x"}, {}, "does not hold review_url"),
+                ({**receipt, "batch": {}}, {}, "does not hold batch"),
+                ({**receipt, "batch_id": other}, {}, "another batch or revision"),
+                (receipt, {"revision": "3"}, "another batch or revision"),
+                ({**receipt, "batch_id": other}, {"batch_id": other}, "another batch than the case submitted"),
+                (receipt, {"batch_id": "batch 1"}, "the service's id"),
+                ({**receipt, "review_revision": 0}, {"revision": "0"}, "positive number"),
+                ({**receipt, "resolution_by_flag_id": {}}, {}, "the resolutions sent"),
+                ({**receipt, "assessment_changes": None}, {}, "the assessment changes sent")):
+            self.assertIn(reason, write(case, payload, expect=2, **options).stderr, reason)
+        self.assertFalse(list(receipts.glob("resolution-*")))
+
+        self.assertEqual(json.loads(write(case, receipt).stdout),
+                         {"ok": True, "already_recorded": False, "receipt": "receipts/resolution-2.json"})
+        path = receipts / "resolution-2.json"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), receipt)
+        # Written once: a later receipt for the same revision leaves it as it was.
+        self.assertTrue(json.loads(write(case, {**receipt, "recovered": True}).stdout)["already_recorded"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), receipt)
+        # A recovered resolution at a later revision is its own receipt.
+        recovered = {**receipt, "review_revision": 3, "recovered": True}
+        self.assertEqual(json.loads(write(case, recovered, revision="3").stdout)["receipt"], "receipts/resolution-3.json")
+        # Only the two receipts were added: data/fact-check.json, the gate approvals and the ingest marker are as they were.
+        after = {path.relative_to(case): path.read_bytes() for path in case.rglob("*") if path.is_file()}
+        self.assertEqual(set(after) - set(before), {Path("receipts") / "resolution-2.json", Path("receipts") / "resolution-3.json"})
+        self.assertEqual({key: value for key, value in after.items() if key in before}, before)
+
+        # The write checks the submission again under the case lock: a case changed since the check is refused.
+        findings = case / "data" / "findings.json"
+        findings.write_text(json.dumps({**json.loads(findings.read_text(encoding="utf-8")), "changed": True}), encoding="utf-8")
+        self.assertIn("or the case changed since it was", write(case, {**receipt, "review_revision": 4}, revision="4", expect=2).stderr)
+        self.assertIn("or the case changed since it was", check(case, expect=2).stderr)
+        self.assertFalse((receipts / "resolution-4.json").exists())
+        self.config.write_text(json.dumps({"knowledge_destination": {"mode": "solo"}}), encoding="utf-8")
+        self.assertIn("not in newsroom mode", write(case, receipt, expect=2).stderr)
+        self.assertIn("not in newsroom mode", check(case, expect=2).stderr)
+
+    def test_the_release_and_case_review_steps_show_only_on_a_newsroom_case_whose_batch_was_submitted(self) -> None:
         case = self.submitted("released")
         seam = ROOT / "scripts" / "spotlight-orchestration.py"
         status = lambda: json.loads(self.run_seam("status", "--json", str(case), script=seam).stdout)
         # Submitted, not yet sealed: still the ingest note.
         self.assertNotIn("newsroom_release", status())
+        self.assertNotIn("newsroom_case_review", status())
         self.run_seam("decide-ingest", "completed", str(case), script=seam)
         sealed = status()
         self.assertEqual(sealed["next_phase"], "complete")
         self.assertNotIn("newsroom_edition", sealed)
+        review = sealed["newsroom_case_review"]
+        self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list`", review)
+        for words in ("Only when the journalist says the reviewer handed decision flags back", "one flag at a time",
+                      "Amend allows only accept_with_amendments", "Every decision needs a reason",
+                      "`web_research` is true", "attach no evidence", "writes nothing into the case folder",
+                      "Never edit data/fact-check.json", "`--send --revision N`", "Never edit or invent an ID",
+                      "the journalist approves the batch there, not you", "in the background", "`SPOTLIGHT_SIGN_IN_URL: `",
+                      "never send them again", "`stale`", "`not_applied`", "`refused`",
+                      "Exit 0:", "Exit 2:", "Exit 3:", "Exit 4:", "Exit 5:"):
+            self.assertIn(words, review)
+        self.assertNotIn("token", review.lower())
         note = sealed["newsroom_release"]
         self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list`", note)
         for words in ("approved the batch in the newsroom", "`--select ID...`", "`--all`", "Never edit or invent an ID",
@@ -258,6 +346,7 @@ class NewsroomPackage(GATES.CaseFixture):
                                env={**os.environ, "SPOTLIGHT_CONFIG": str(solo)})
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertNotIn("newsroom_release", json.loads(plain.stdout))
+        self.assertNotIn("newsroom_case_review", json.loads(plain.stdout))
         # A completed case whose ingest went elsewhere gets no note.
         from spotlight_orchestration import cli
         elsewhere = self.root / "elsewhere"
@@ -269,7 +358,11 @@ class NewsroomPackage(GATES.CaseFixture):
         try:
             self.assertEqual(cli._with_newsroom_note(completed, str(elsewhere)), completed)
             (elsewhere / "data" / "ingestion.json").write_text(json.dumps({"status": "completed", "destination": "newsroom"}), encoding="utf-8")
-            self.assertIn("newsroom_release", cli._with_newsroom_note(completed, str(elsewhere)))
+            noted = cli._with_newsroom_note(completed, str(elsewhere))
+            self.assertEqual(set(noted) - set(completed), {"newsroom_release", "newsroom_case_review"})
+            # A case at Ingest gets the ingest note only.
+            at_ingest = {"status": "active", "next_phase": "ingest"}
+            self.assertEqual(set(cli._with_newsroom_note(at_ingest, str(elsewhere))) - set(at_ingest), {"newsroom_edition"})
             declined = {**completed, "ingest": {"state": "declined", "resume_at": "complete"}}
             self.assertEqual(cli._with_newsroom_note(declined, str(elsewhere)), declined)
         finally:
