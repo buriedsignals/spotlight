@@ -288,6 +288,25 @@ exits with one of these codes:
 
 The command needs Node 22.19 or later and no `npm install`.
 
+### After the submit
+
+Once the batch is submitted, the agent seals the case, and the resolver
+reports it `complete`: Spotlight's own steps have ended. The case is not
+finished, because the newsroom's Case Review has only begun. On a
+newsroom-mode install the status of a case whose ingest completed with
+destination `newsroom` says so in a `newsroom_submitted` field, and the agent
+tells the member the batch is in Case Review rather than that the case is
+done. The note names the two steps that follow, each with its own field:
+
+- `newsroom_case_review`, during Case Review: when the journalist says the
+  reviewer handed decision flags back.
+- `newsroom_release`, after Case Review: when the journalist has approved
+  the batch and asks for a publication review.
+
+Spotlight cannot see how far the review has got, so the agent asks the
+journalist rather than assumes either step. A solo install, or a case not
+yet sealed, carries none of these fields.
+
 ### Publication review
 
 Once the journalist has approved a submitted batch in the newsroom, its
@@ -341,8 +360,8 @@ While the journalist reviews a submitted batch, the newsroom's decision
 checks may raise flags on its claims. On the review page the journalist can
 hand a flag back to the agent by saving it as **Amend** or **Investigate
 further**, with an optional note. The status of a submitted case carries the
-step in a `newsroom_case_review` field, next to `newsroom_release`; Spotlight
-cannot tell what stage the review is in, so the agent acts only when the
+step in a `newsroom_case_review` field (see "After the submit"); Spotlight
+cannot tell what stage the review is in, so the agent acts when the
 journalist says flags were handed back. The agent runs:
 
 ```

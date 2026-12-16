@@ -315,15 +315,24 @@ class NewsroomPackage(GATES.CaseFixture):
         seam = ROOT / "scripts" / "spotlight-orchestration.py"
         status = lambda: json.loads(self.run_seam("status", "--json", str(case), script=seam).stdout)
         # Submitted, not yet sealed: still the ingest note.
-        self.assertNotIn("newsroom_release", status())
-        self.assertNotIn("newsroom_case_review", status())
+        unsealed = status()
+        for field in ("newsroom_submitted", "newsroom_release", "newsroom_case_review"):
+            self.assertNotIn(field, unsealed)
         self.run_seam("decide-ingest", "completed", str(case), script=seam)
         sealed = status()
         self.assertEqual(sealed["next_phase"], "complete")
         self.assertNotIn("newsroom_edition", sealed)
+        # Sealed is not finished: the batch is in the newsroom's Case Review.
+        submitted = sealed["newsroom_submitted"]
+        for words in ("was submitted for the newsroom's Case Review", "The case is not finished",
+                      "Do not tell the member the case is done", "tell them the batch is in Case Review", "approves it there",
+                      "When the journalist says the reviewer handed decision flags back, follow `newsroom_case_review`",
+                      "Once the journalist has approved the batch and asks for a publication review, follow `newsroom_release`"):
+            self.assertIn(words, submitted)
         review = sealed["newsroom_case_review"]
         self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list`", review)
-        for words in ("Only when the journalist says the reviewer handed decision flags back", "one flag at a time",
+        for words in ("The step during the newsroom's Case Review",
+                      "When the journalist says the reviewer handed decision flags back", "one flag at a time",
                       "Amend allows only accept_with_amendments", "Every decision needs a reason",
                       "`web_research` is true", "attach no evidence", "writes nothing into the case folder",
                       "Never edit data/fact-check.json", "`--send --revision N`", "Never edit or invent an ID",
@@ -334,7 +343,7 @@ class NewsroomPackage(GATES.CaseFixture):
         self.assertNotIn("token", review.lower())
         note = sealed["newsroom_release"]
         self.assertIn("`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list`", note)
-        for words in ("approved the batch in the newsroom", "`--select ID...`", "`--all`", "Never edit or invent an ID",
+        for words in ("The step after the newsroom's Case Review", "approved the batch in the newsroom", "`--select ID...`", "`--all`", "Never edit or invent an ID",
                       "records left out of it stop being public", "in the background", "`SPOTLIGHT_SIGN_IN_URL: `",
                       "Exit 0:", "Exit 2:", "Exit 3:", "Exit 4:", "Exit 5:"):
             self.assertIn(words, note)
@@ -345,8 +354,8 @@ class NewsroomPackage(GATES.CaseFixture):
         plain = subprocess.run([sys.executable, str(seam), "status", "--json", str(case)], capture_output=True, text=True,
                                env={**os.environ, "SPOTLIGHT_CONFIG": str(solo)})
         self.assertEqual(plain.returncode, 0, plain.stderr)
-        self.assertNotIn("newsroom_release", json.loads(plain.stdout))
-        self.assertNotIn("newsroom_case_review", json.loads(plain.stdout))
+        for field in ("newsroom_submitted", "newsroom_release", "newsroom_case_review"):
+            self.assertNotIn(field, json.loads(plain.stdout))
         # A completed case whose ingest went elsewhere gets no note.
         from spotlight_orchestration import cli
         elsewhere = self.root / "elsewhere"
@@ -359,7 +368,7 @@ class NewsroomPackage(GATES.CaseFixture):
             self.assertEqual(cli._with_newsroom_note(completed, str(elsewhere)), completed)
             (elsewhere / "data" / "ingestion.json").write_text(json.dumps({"status": "completed", "destination": "newsroom"}), encoding="utf-8")
             noted = cli._with_newsroom_note(completed, str(elsewhere))
-            self.assertEqual(set(noted) - set(completed), {"newsroom_release", "newsroom_case_review"})
+            self.assertEqual(set(noted) - set(completed), {"newsroom_submitted", "newsroom_release", "newsroom_case_review"})
             # A case at Ingest gets the ingest note only.
             at_ingest = {"status": "active", "next_phase": "ingest"}
             self.assertEqual(set(cli._with_newsroom_note(at_ingest, str(elsewhere))) - set(at_ingest), {"newsroom_edition"})

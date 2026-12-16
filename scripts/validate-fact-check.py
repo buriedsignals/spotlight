@@ -50,6 +50,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from evidence_anchors import (
+    ACQUIRED_PATH_KEYS,
+    ItemPaths,
+    bundle_path_index,
     fact_checker_acquired,
     fetch_registry,
     case_evidence_path,
@@ -62,7 +65,8 @@ from evidence_anchors import (
 
 
 from verdicts import allowed_verdicts, fact_check_version, positive_verdicts
-ARTIFACT_PATH_KEYS = ("raw_path", "downloaded_document_path", "screenshot_path", "path")
+# The index (bundle_path_index) resolves the same keys.
+ARTIFACT_PATH_KEYS = ACQUIRED_PATH_KEYS
 SUPPORT_TYPES = {"direct", "indirect", "inferred", "contradicted", "insufficient"}
 
 def load_object(path: Path) -> dict[str, Any]:
@@ -272,31 +276,19 @@ def support_failures(item: dict[str, Any], finding_id: str, verdict: str) -> lis
     ]
 
 
-def items_owning(case_dir: Path, bundles: dict[str, dict[str, Any]], paths: set[Path]) -> list[tuple[dict[str, Any], bool]]:
+def items_owning(
+    bundles: dict[str, dict[str, Any]], index: dict[str, ItemPaths], paths: set[Path],
+) -> list[tuple[dict[str, Any], bool]]:
     """Bundle items whose artifact (or a derivative of it) is one of ``paths``.
 
     The flag is True when the path is a text derivative flagged for human
-    verification.
+    verification. ``index`` is ``bundle_path_index`` of ``bundles``.
     """
-    owners: list[tuple[dict[str, Any], bool]] = []
-    for item in bundles.values():
-        owned = {
-            path for key in ARTIFACT_PATH_KEYS
-            if (path := case_evidence_path(case_dir, item.get(key))) is not None
-        }
-        flagged = False
-        derivatives = item.get("text_derivatives")
-        for derivative in derivatives if isinstance(derivatives, list) else []:
-            if not isinstance(derivative, dict):
-                continue
-            path = case_evidence_path(case_dir, derivative.get("path"))
-            if path is not None:
-                owned.add(path)
-                if path in paths and derivative.get("human_verification_required") is True:
-                    flagged = True
-        if owned & paths:
-            owners.append((item, flagged))
-    return owners
+    return [
+        (item, bool(index[evidence_id].flagged & paths))
+        for evidence_id, item in bundles.items()
+        if index[evidence_id].owned & paths
+    ]
 
 
 def validate_evidence_entry(
@@ -308,6 +300,7 @@ def validate_evidence_entry(
     *,
     canonical_bundle: bool,
     verdict: str,
+    path_index: dict[str, ItemPaths],
 ) -> tuple[set[Path], list[str], dict[str, list[str]]]:
     """Check one evidence_for anchor of a positive verdict.
 
@@ -365,7 +358,7 @@ def validate_evidence_entry(
     # An anchor citing a stored file by path relies on the source the bundle
     # recorded for that file, so that source must be able to anchor a
     # positive verdict too.
-    for item, flagged_derivative in items_owning(case_dir, bundles, paths):
+    for item, flagged_derivative in items_owning(bundles, path_index, paths):
         evidence_id = normalized(item.get("id")) or "?"
         # An item cited by id already had its source checked above.
         reasons = [] if evidence_id == bundle_id else source_ineligibility(item)
@@ -431,6 +424,8 @@ def validate(case_dir: Path) -> tuple[list[dict[str, Any]], int]:
             bundle_error = str(exc)
     bundles, bundle_index_failures = bundle_items(bundle_doc)
     canonical_bundle = bool(bundle_doc and isinstance(bundle_doc.get("items"), list))
+    # Every item's paths, resolved at most once in the run, on first use.
+    path_index = bundle_path_index(case_dir, bundles)
 
     raw_findings = findings_doc.get("findings")
     if not isinstance(raw_findings, list) or not raw_findings:
@@ -556,6 +551,7 @@ def validate(case_dir: Path) -> tuple[list[dict[str, Any]], int]:
                 bundles,
                 canonical_bundle=canonical_bundle,
                 verdict=status,
+                path_index=path_index,
             )
             fact_check_paths.update(entry_paths)
             failures.extend(f"evidence_for[{index}]: {reason}" for reason in entry_failures)
@@ -568,7 +564,7 @@ def validate(case_dir: Path) -> tuple[list[dict[str, Any]], int]:
                 "source_ref, or evidence_bundle_id to evidence_for"
             )
         elif status == "verified" and version == "1.1" and not any(
-                isinstance(entry, dict) and fact_checker_acquired(case_dir, entry, bundles, registry) for entry in evidence_for):
+                isinstance(entry, dict) and fact_checker_acquired(case_dir, entry, bundles, registry, path_index) for entry in evidence_for):
             # r12 (r12-ingest-audit A3): both verified rows cited only the
             # investigator's capture. An investigator's saved copy alone never
             # makes a verdict verified (agents/fact-checker.md).

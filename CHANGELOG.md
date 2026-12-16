@@ -4,6 +4,25 @@ All notable changes to Spotlight. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Fixed — A submitted newsroom case no longer reads as finished
+
+- After the newsroom submit, the sealed case's status reports `complete`, but
+  the newsroom's Case Review has only begun. On a newsroom-mode install the
+  status now carries `newsroom_submitted`, which tells the agent to say the
+  batch is in Case Review, not that the case is done, and names the steps
+  that follow.
+- `newsroom_case_review` and `newsroom_release` now read as the expected
+  steps during and after Case Review, each with its trigger, rather than
+  optional extras.
+
+### Fixed — The fact-check validator no longer slows the review page
+
+- `scripts/validate-fact-check.py` resolved every evidence item's files again
+  for every anchor; on a case with about 430 evidence items it took 11 s, and
+  a review-page view before the Investigation gate about 25 s. It now
+  resolves each item's files once per run (1.7 s and 4.4 s on that case), with
+  the same output.
+
 ### Added — Case Review amendments for newsroom cases, without the launcher
 
 - `harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list` lists the decision
