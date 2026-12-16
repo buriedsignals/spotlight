@@ -8,8 +8,9 @@ import os
 import re
 from datetime import datetime
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 RLM_LEAD_MARKER = "# RLM-distilled leads from"
@@ -283,11 +284,72 @@ def fact_checker_capture(case_dir: Path, relative: str, registry: dict[str, Any]
     return path is not None and path.is_file() and sha256_file(path) == entry.get("sha256")
 
 
-def item_lists(case_dir: Path, item: dict[str, Any], relative: str) -> bool:
-    """Whether an evidence-bundle item lists the case file ``relative``."""
+@dataclass(frozen=True)
+class ItemPaths:
+    """An evidence-bundle item's case files, resolved once per validation run.
+
+    Resolving every item's paths again for every anchor made the fact-check
+    validator quadratic in the bundle size. The index lives only as long as
+    one run: scripts that write case files share ``case_evidence_path`` and
+    must never see a stale answer.
+    """
+
+    owned: frozenset[Path]  # artifacts (ACQUIRED_PATH_KEYS) and text derivatives
+    flagged: frozenset[Path]  # text derivatives flagged for human verification
+
+
+def item_paths(case_dir: Path, item: dict[str, Any]) -> ItemPaths:
+    """Resolve one item's artifact and text-derivative paths."""
+    owned = {path for key in ACQUIRED_PATH_KEYS if (path := case_evidence_path(case_dir, item.get(key))) is not None}
+    flagged: set[Path] = set()
+    derivatives = item.get("text_derivatives")
+    for derivative in derivatives if isinstance(derivatives, list) else []:
+        if not isinstance(derivative, dict):
+            continue
+        path = case_evidence_path(case_dir, derivative.get("path"))
+        if path is not None:
+            owned.add(path)
+            if derivative.get("human_verification_required") is True:
+                flagged.add(path)
+    return ItemPaths(frozenset(owned), frozenset(flagged))
+
+
+class BundlePathIndex(dict[str, ItemPaths]):
+    """``item_paths`` per bundle item, keyed as ``bundles`` is.
+
+    An item is resolved when first looked up and kept for the run. Resolving
+    lazily keeps the validator's behaviour where it never looks at an item's
+    files: a malformed path that ``case_evidence_path`` cannot resolve fails
+    only where it failed before.
+    """
+
+    def __init__(self, case_dir: Path, bundles: Mapping[str, dict[str, Any]]) -> None:
+        super().__init__()
+        self._case_dir = case_dir
+        self._bundles = bundles
+
+    def __missing__(self, evidence_id: str) -> ItemPaths:
+        paths = self[evidence_id] = item_paths(self._case_dir, self._bundles[evidence_id])
+        return paths
+
+
+def bundle_path_index(case_dir: Path, bundles: Mapping[str, dict[str, Any]]) -> BundlePathIndex:
+    """A per-run ``BundlePathIndex`` of ``bundles``."""
+    return BundlePathIndex(case_dir, bundles)
+
+
+def item_lists(case_dir: Path, item: dict[str, Any], relative: str,
+               owned: frozenset[Path] | None = None) -> bool:
+    """Whether an evidence-bundle item lists the case file ``relative``.
+
+    ``owned`` is the item's ``ItemPaths.owned`` when the caller indexed the
+    bundle; without it the item's paths are resolved here.
+    """
     target = case_evidence_path(case_dir, relative)
     if target is None:
         return False
+    if owned is not None:
+        return target in owned
     listed = [item.get(key) for key in ACQUIRED_PATH_KEYS]
     derivatives = item.get("text_derivatives")
     listed += [d.get("path") for d in derivatives if isinstance(d, dict)] if isinstance(derivatives, list) else []
@@ -295,7 +357,8 @@ def item_lists(case_dir: Path, item: dict[str, Any], relative: str) -> bool:
 
 
 def fact_checker_acquired(case_dir: Path, entry: dict[str, Any], bundles: dict[str, dict[str, Any]],
-                          registry: dict[str, Any] | None) -> bool:
+                          registry: dict[str, Any] | None,
+                          index: Mapping[str, ItemPaths] | None = None) -> bool:
     """Whether an evidence_for entry quotes from a file the fact-checker
     acquired, and any evidence item it cites lists that same file.
 
@@ -305,12 +368,20 @@ def fact_checker_acquired(case_dir: Path, entry: dict[str, Any], bundles: dict[s
     ref = entry.get("source_ref") if isinstance(entry.get("source_ref"), dict) else {}
     paths = [p for p in (ref.get("path"), entry.get("local_file")) if isinstance(p, str) and p.strip()]
     cites = entry.get("evidence_bundle_id") is not None
-    cited = bundles.get(normalized(entry.get("evidence_bundle_id"))) if cites else None
+    cited_id = normalized(entry.get("evidence_bundle_id"))
+    cited = bundles.get(cited_id) if cites else None
+
+    # ``index`` (bundle_path_index, same keys as ``bundles``) saves resolving
+    # every item's paths again for each entry.
+    def owned(evidence_id: str) -> frozenset[Path] | None:
+        return index[evidence_id].owned if index is not None else None
+
     for path in paths:
         if registry is not None:
             acquired = fact_checker_capture(case_dir, path, registry)
         else:
-            acquired = any(item.get("created_by") == "fact-checker" and item_lists(case_dir, item, path) for item in bundles.values())
-        if acquired and (not cites or (cited is not None and item_lists(case_dir, cited, path))):
+            acquired = any(item.get("created_by") == "fact-checker" and item_lists(case_dir, item, path, owned(evidence_id))
+                           for evidence_id, item in bundles.items())
+        if acquired and (not cites or (cited is not None and item_lists(case_dir, cited, path, owned(cited_id)))):
             return True
     return False

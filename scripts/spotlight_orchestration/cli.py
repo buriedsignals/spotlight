@@ -156,11 +156,26 @@ NEWSROOM_INGEST = (
 
 
 # A newsroom case whose batch was submitted (its ingest completed with
-# destination "newsroom"): the publication review step. Spotlight cannot know
+# destination "newsroom"). The resolver reports it `complete` because
+# Spotlight's own steps have ended, but the newsroom's Case Review has only
+# begun: this note says so, and names the two steps that follow.
+NEWSROOM_SUBMITTED = (
+    "Newsroom edition. This case's batch was submitted for the newsroom's Case Review. "
+    "The case is not finished: `complete` means only that Spotlight's own steps have ended. Do not tell the member "
+    "the case is done; unless the journalist says the review has moved on, tell them the batch is in Case Review. "
+    "Next, the journalist reviews the batch on the "
+    "newsroom's review page and approves it there. Spotlight cannot see how far the review has got, so ask the "
+    "journalist rather than assume. When the journalist says the reviewer handed decision flags back, follow "
+    "`newsroom_case_review`. Once the journalist has approved the batch and asks for a publication review, "
+    "follow `newsroom_release`."
+)
+
+
+# The publication review step, after Case Review. Spotlight cannot know
 # when the newsroom admitted the batch, so the note is conditional.
 NEWSROOM_RELEASE = (
-    "Newsroom edition. This case's batch was submitted to the newsroom. Only when the journalist has approved "
-    "the batch in the newsroom and asks for a publication review: run "
+    "Newsroom edition. The step after the newsroom's Case Review. When the journalist has approved "
+    "the batch in the newsroom and asks for a publication review, run "
     "`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-release.ts {CASE_DIR} --list` and go through the "
     "listed claims, events and story arcs with the journalist. Each release is a complete snapshot: once an "
     "editor approves it, it replaces the case's public context, and records left out of it stop being public. "
@@ -190,8 +205,8 @@ NEWSROOM_RELEASE = (
 # reviewer may hand decision flags back to the agent during Case Review.
 # Spotlight cannot know when, so the note is conditional too.
 NEWSROOM_CASE_REVIEW = (
-    "Newsroom edition. This case's batch was submitted to the newsroom. Only when the journalist says the reviewer "
-    "handed decision flags back (saved Amend or Investigate further on the review page): run "
+    "Newsroom edition. The step during the newsroom's Case Review. When the journalist says the reviewer "
+    "handed decision flags back (saved Amend or Investigate further on the review page), run "
     "`NODE_USE_ENV_PROXY=1 node harness/pi/src/newsroom-resolve.ts {CASE_DIR} --list`. It lists the flags handed "
     "over, each with its code, reason and excerpts, the reviewer's note, the claim, the claim's `assessments` "
     "(each with its `assessment_id`), its `basis_candidates` and the actions it allows. If it gives a `notice`, "
@@ -259,7 +274,8 @@ def _with_newsroom_note(status: dict[str, object], case_dir: str) -> dict[str, o
             return status
         notes = {"newsroom_edition": NEWSROOM_INGEST}
     elif _submitted_to_newsroom(status, case_dir):
-        notes = {"newsroom_case_review": NEWSROOM_CASE_REVIEW, "newsroom_release": NEWSROOM_RELEASE}
+        notes = {"newsroom_submitted": NEWSROOM_SUBMITTED, "newsroom_case_review": NEWSROOM_CASE_REVIEW,
+                 "newsroom_release": NEWSROOM_RELEASE}
     else:
         return status
     try:

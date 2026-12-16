@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -17,6 +18,8 @@ SPEC = importlib.util.spec_from_file_location("validate_fact_check", SCRIPT)
 VALIDATOR = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(VALIDATOR)
+# Loaded by the validator from scripts/.
+anchors_item_lists = sys.modules["evidence_anchors"].item_lists
 REPORT_FIXTURE_SPEC = importlib.util.spec_from_file_location(
     "spotlight_report_fixture", ROOT / "tests" / "render-report-check.py"
 )
@@ -97,13 +100,13 @@ def main() -> int:
         }
         _, failures, _ = VALIDATOR.validate_evidence_entry(
             case, entry, "F1", "Acme paid Doe.", {},
-            canonical_bundle=False, verdict="verified",
+            canonical_bundle=False, verdict="verified", path_index={},
         )
         require(not failures, f"valid artifact hash rejected: {failures}")
         entry["sha256"] = "0" * 64
         _, failures, _ = VALIDATOR.validate_evidence_entry(
             case, entry, "F1", "Acme paid Doe.", {},
-            canonical_bundle=False, verdict="verified",
+            canonical_bundle=False, verdict="verified", path_index={},
         )
         require(any("does not match" in item for item in failures), "stale hash accepted")
 
@@ -395,7 +398,105 @@ def main() -> int:
         finally:
             del os.environ["SPOTLIGHT_HARNESS_DATA"]
 
-    print("validate-fact-check characterization: 25 passed")
+    # The path index resolves each bundle item's files once per run. Owners,
+    # their order and the flagged-derivative mark are as resolving each item
+    # again for every anchor gave them.
+    with tempfile.TemporaryDirectory() as tmp:
+        case = Path(tmp) / "case"
+        (case / "research").mkdir(parents=True)
+        for name in ("a.md", "a.txt", "b.md", "b.txt", "c.md"):
+            (case / "research" / name).write_text(name, encoding="utf-8")
+        (Path(tmp) / "outside.md").write_text("outside", encoding="utf-8")
+        bundles = {
+            "A": {"id": "A", "created_by": "fact-checker", "raw_path": "research/a.md",
+                  "text_derivatives": [{"path": "research/a.txt", "human_verification_required": True}]},
+            "B": {"id": "B", "downloaded_document_path": "./research/b.md",
+                  "text_derivatives": [{"path": "research/b.txt", "human_verification_required": False},
+                                       "not a derivative", {"path": 5}]},
+            "C": {"id": "C", "raw_path": "research/a.md", "screenshot_path": "../outside.md", "path": 42},
+            "D": {"id": "D", "raw_path": "research/missing.md", "text_derivatives": "not a list"},
+        }
+        index = VALIDATOR.bundle_path_index(case, bundles)
+        resolved = {name: (case / "research" / name).resolve() for name in ("a.md", "a.txt", "b.md", "b.txt", "c.md")}
+        require(index["A"] == VALIDATOR.ItemPaths(frozenset({resolved["a.md"], resolved["a.txt"]}), frozenset({resolved["a.txt"]}))
+                and index["B"].owned == {resolved["b.md"], resolved["b.txt"]} and not index["B"].flagged
+                and index["C"].owned == {resolved["a.md"]} and not index["D"].owned,
+                f"the path index resolved the wrong files: {index}")
+
+        def owners(*names: str) -> list[tuple[str, bool]]:
+            found = VALIDATOR.items_owning(bundles, index, {resolved[name] for name in names})
+            return [(item["id"], flagged) for item, flagged in found]
+
+        require(owners("a.md") == [("A", False), ("C", False)], f"shared artifact owners changed: {owners('a.md')}")
+        require(owners("a.txt") == [("A", True)], f"a flagged derivative was not marked: {owners('a.txt')}")
+        require(owners("a.txt", "a.md") == [("A", True), ("C", False)], "owners left bundle order")
+        require(owners("b.txt") == [("B", False)], f"an unflagged derivative was marked: {owners('b.txt')}")
+        require(owners("c.md") == [], "an unlisted file found an owner")
+
+        # item_lists and fact_checker_acquired answer the same with the index as without it.
+        relatives = ["research/a.md", "research/a.txt", "./research/b.md", "research/b.txt", "research/c.md",
+                     "../outside.md", "research/missing.md"]
+        for evidence_id, item in bundles.items():
+            for relative in relatives:
+                require(anchors_item_lists(case, item, relative, index[evidence_id].owned)
+                        == anchors_item_lists(case, item, relative),
+                        f"item_lists with the index disagrees for {evidence_id} {relative}")
+        receipt = {"research/a.txt": {"acquired_by": "fact-checker", "url": "https://example.org/a",
+                                      "accessed": "2026-07-10T12:00:00Z",
+                                      "sha256": hashlib.sha256(b"a.txt").hexdigest()}}
+        for registry in (None, receipt):
+            for cited in (None, "A", "B", "C", "missing"):
+                for relative in relatives:
+                    entry = {"local_file": relative, **({"evidence_bundle_id": cited} if cited else {})}
+                    require(VALIDATOR.fact_checker_acquired(case, entry, bundles, registry, index)
+                            == VALIDATOR.fact_checker_acquired(case, entry, bundles, registry),
+                            f"fact_checker_acquired with the index disagrees for {cited} {relative} ({registry})")
+        require(VALIDATOR.fact_checker_acquired(case, {"local_file": "research/a.txt", "evidence_bundle_id": "A"},
+                                                bundles, receipt, index), "a registry receipt was not honoured")
+        require(VALIDATOR.fact_checker_acquired(case, {"local_file": "research/a.txt", "evidence_bundle_id": "A"},
+                                                bundles, None, index), "the fact-checker's derivative was not its own")
+
+    # End to end: a verdict anchored on a derivative flagged for human
+    # verification fails, and passes once the flag is cleared.
+    with tempfile.TemporaryDirectory() as tmp:
+        case = REPORT_FIXTURE.build_case(Path(tmp))
+        record = case / "research" / "official-record.md"
+        (case / "research" / "official-record.txt").write_text(record.read_text(encoding="utf-8"), encoding="utf-8")
+        bundle_path = case / "data" / "evidence-bundle.json"
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        bundle["items"][0]["text_derivatives"] = [
+            {"path": "research/official-record.txt", "human_verification_required": True}]
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        fact_check_path = case / "data" / "fact-check.json"
+        fact_check = json.loads(fact_check_path.read_text(encoding="utf-8"))
+        fact_check["claims"][0]["evidence_for"][0]["local_file"] = "research/official-record.txt"
+        fact_check_path.write_text(json.dumps(fact_check), encoding="utf-8")
+        results, code = VALIDATOR.validate(case)
+        require(code == 3 and "E1, which has a text derivative flagged for human verification" in json.dumps(results),
+                f"a verdict anchored on a flagged derivative passed: {results}")
+        bundle["items"][0]["text_derivatives"][0]["human_verification_required"] = False
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        results, code = VALIDATOR.validate(case)
+        require(code == 0, f"a cleared derivative still blocks the verdict: {results}")
+
+    # The index resolves an item only when a verdict looks at its files, as
+    # before it: a malformed path on an item no positive verdict relies on
+    # does not stop the run.
+    with tempfile.TemporaryDirectory() as tmp:
+        case = REPORT_FIXTURE.build_case(Path(tmp))
+        bundle_path = case / "data" / "evidence-bundle.json"
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        bundle["items"].append({**bundle["items"][0], "id": "E7", "raw_path": "research/a\x00b"})
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        fact_check_path = case / "data" / "fact-check.json"
+        fact_check = json.loads(fact_check_path.read_text(encoding="utf-8"))
+        for claim in fact_check["claims"]:
+            claim["verdict"] = "unverified"
+        fact_check_path.write_text(json.dumps(fact_check), encoding="utf-8")
+        results, code = VALIDATOR.validate(case)
+        require(code == 0, f"an unused malformed bundle path stopped the run: {results}")
+
+    print("validate-fact-check characterization: 28 passed")
     return 0
 
 

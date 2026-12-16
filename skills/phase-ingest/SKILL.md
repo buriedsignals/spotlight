@@ -107,4 +107,8 @@ spotlight_transition({
 })
 ```
 
-Resolve again. `completed` / `complete` means the pipeline has ended.
+Resolve again. `completed` / `complete` means Spotlight's pipeline has ended.
+In the newsroom edition the status then carries `newsroom_submitted`: the
+batch is in the newsroom's Case Review and the case is not finished. Do not
+tell the member the case is done; follow that note, which names the Case
+Review and release steps that follow.

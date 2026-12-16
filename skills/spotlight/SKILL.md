@@ -177,7 +177,9 @@ On every new or recovered session, run preflight to recover and bind the
 absolute active case directory, then call `spotlight_resolve({})`. Dynamically
 invoke its single non-null `owner` and pass the returned `phase`, `missing`,
 `attempts`, and `resume` fields unchanged. If status is `blocked`, stop and
-present the unresolved gap and exhausted attempt. If phase is `complete`, stop.
+present the unresolved gap and exhausted attempt. If phase is `complete`, stop;
+in the newsroom edition, first follow the status's `newsroom_submitted` note:
+the case is not finished while the newsroom reviews its batch.
 
 The resolver hashes current inputs before accepting either approval or a
 downstream decision. Changed methodology inputs reopen methodology approval;
