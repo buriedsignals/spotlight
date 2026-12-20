@@ -14,8 +14,6 @@ bash tests/spotlight-uninstall-check.sh || { echo "Spotlight uninstall cleanup c
 [ -x scripts/spotlight-uninstall ] || note "scripts/spotlight-uninstall must be executable so install does not dirty the checkout"
 includes .gitignore '.venv/'
 
-excludes index.html 'Scoutpost'
-excludes index.html 'Splash'
 includes skills/navigator/SKILL.md 'OSINT tool discovery'
 includes scripts/navigator-connect 'NavigatorInstallerBridge'
 includes scripts/navigator-connect 'selected_runtime(args.runtime)'
