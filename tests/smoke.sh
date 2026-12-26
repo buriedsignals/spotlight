@@ -190,7 +190,7 @@ fi
 
 echo ""
 echo "── Entry points ──"
-for f in DISCLAIMER.md LICENSE VALIDATED_DEPENDENCIES.md; do
+for f in index.html DISCLAIMER.md LICENSE VALIDATED_DEPENDENCIES.md; do
   if [ -f "$f" ]; then
     ok "$f present"
   else

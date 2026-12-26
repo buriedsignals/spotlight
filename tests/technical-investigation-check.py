@@ -151,7 +151,7 @@ def main() -> int:
     ):
         fail(errors, "daily upstream watcher must persist drift in the review issue")
 
-    for path in (ROOT / "README.md", ROOT / "NOTICE.md"):
+    for path in (ROOT / "README.md", ROOT / "NOTICE.md", ROOT / "index.html"):
         text = path.read_text(encoding="utf-8")
         if "CTI Expert" not in text or "Hieu Ngo" not in text:
             fail(errors, f"{path.name} lacks the required CTI Expert acknowledgement")

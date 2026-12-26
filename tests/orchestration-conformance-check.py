@@ -983,6 +983,10 @@ class OrchestrationConformance(unittest.TestCase):
     def test_public_workflow_surfaces_require_report_before_ingest_and_name_outputs(
         self,
     ) -> None:
+        guide = PUBLIC_GUIDE.read_text(encoding="utf-8")
+        guide_pipeline = guide.split('<section id="pipeline">', 1)[1].split(
+            "</section>", 1
+        )[0]
         readme = ROOT_README.read_text(encoding="utf-8")
         readme_workflow = readme.split("## Investigation Workflow", 1)[1].split(
             "## Readiness Criteria", 1
@@ -992,6 +996,7 @@ class OrchestrationConformance(unittest.TestCase):
         )[0]
 
         for label, workflow in (
+            ("docs/index.html", guide_pipeline),
             ("README.md", readme_workflow),
         ):
             with self.subTest(surface=label):
@@ -1000,6 +1005,7 @@ class OrchestrationConformance(unittest.TestCase):
                     r"(?s)Investigation gate.*Report.*Ingest",
                 )
         for label, outputs in (
+            ("docs/index.html", guide_pipeline),
             ("README.md", readme_outputs),
         ):
             with self.subTest(surface=label):
@@ -1012,6 +1018,7 @@ class OrchestrationConformance(unittest.TestCase):
 
     def test_public_docs_define_the_trusted_local_active_case_boundary(self) -> None:
         for label, surface in (
+            ("docs/index.html", PUBLIC_GUIDE.read_text(encoding="utf-8")),
             ("README.md", ROOT_README.read_text(encoding="utf-8")),
         ):
             with self.subTest(surface=label):
